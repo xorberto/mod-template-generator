@@ -1899,11 +1899,41 @@ def files_to_zip_bytes(files: dict[str, bytes], root_dir: str = "") -> bytes:
     """Bundle ``dict[str, bytes]`` into an in-memory zip archive."""
     buf = io.BytesIO()
     prefix = root_dir.strip("/")
+    now = datetime.datetime.now()
+    timestamp = (
+        max(now.year, 1980),
+        now.month,
+        now.day,
+        now.hour,
+        now.minute,
+        now.second,
+    )
+
+    dir_paths: set[str] = set()
+    if prefix:
+        dir_paths.add(prefix)
+    for rel_path in files:
+        archive_path = f"{prefix}/{rel_path}" if prefix else rel_path
+        parent = PurePosixPath(archive_path).parent
+        while str(parent) not in ("", "."):
+            dir_paths.add(parent.as_posix())
+            parent = parent.parent
+
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for dir_path in sorted(dir_paths):
+            dir_info = zipfile.ZipInfo(f"{dir_path}/")
+            dir_info.date_time = timestamp
+            dir_info.create_system = 3
+            dir_info.compress_type = zipfile.ZIP_STORED
+            dir_info.external_attr = ((0o040755 & 0xFFFF) << 16) | 0x10
+            zf.writestr(dir_info, b"")
+
         for rel_path in sorted(files):
             archive_path = f"{prefix}/{rel_path}" if prefix else rel_path
             info = zipfile.ZipInfo(archive_path)
-            info.date_time = datetime.datetime.now().timetuple()[:6]
+            info.date_time = timestamp
+            info.create_system = 3
+            info.compress_type = zipfile.ZIP_DEFLATED
             if rel_path == "gradlew" or rel_path.endswith(".sh"):
                 info.external_attr = (0o100755 & 0xFFFF) << 16
             else:
