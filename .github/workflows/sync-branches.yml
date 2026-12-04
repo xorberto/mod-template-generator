@@ -1,0 +1,70 @@
+name: Sync Template Branches
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch branches from xorberto/mod-template
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import urllib.request
+
+          url = "https://api.github.com/repos/xorberto/mod-template/branches?per_page=100"
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "mod-template-generator-sync/1.0",
+          }
+          token = os.environ.get("GH_TOKEN")
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          req = urllib.request.Request(url, headers=headers)
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              data = json.loads(resp.read().decode("utf-8"))
+
+          def sort_key(name: str):
+              parts = re.findall(r"\d+", name)
+              return (1, tuple(int(p) for p in parts), name) if parts else (0, (), name)
+
+          branches = [
+              b["name"]
+              for b in data
+              if isinstance(b, dict)
+              and isinstance(b.get("name"), str)
+              and b["name"] != "gh-pages"
+          ]
+          branches.sort(key=sort_key, reverse=True)
+          if not branches:
+              raise SystemExit("No branches returned from xorberto/mod-template")
+
+          with open("docs/branches.json", "w", encoding="utf-8") as fh:
+              json.dump({"branches": branches}, fh, indent=2)
+              fh.write("\n")
+          print("Synced branches:", branches)
+          PY
+
+      - name: Commit updated branches.json if changed
+        run: |
+          if git diff --quiet docs/branches.json; then
+            echo "No branch changes."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/branches.json
+          git commit -m "Sync template branches"
+          git push

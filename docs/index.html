@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Minecraft Mod Template Generator</title>
+  <link rel="stylesheet" href="style.css" />
+  <script src="https://cdn.jsdelivr.net/pyodide/v0.27.5/full/pyodide.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div class="page-shell">
+    <main class="layout-grid">
+      <form id="generatorForm" class="card form-card" novalidate>
+        <section class="form-section">
+          <h2>Minecraft</h2>
+          <div class="field">
+            <label for="branchSelect">Game Version <span class="req">*</span></label>
+            <select id="branchSelect" name="branch" required>
+              <option value="26.3">26.3</option>
+            </select>
+            <small class="hint" id="branchHint"></small>
+          </div>
+        </section>
+
+        <section class="form-section">
+          <h2>Mod Identity</h2>
+          <div class="field-row">
+            <div class="field">
+              <label for="modName">Mod Name <span class="req">*</span></label>
+              <input type="text" id="modName" required placeholder="ExampleMod" />
+              <small class="hint">Case-sensitive</small>
+              <small class="error-msg" id="modNameError"></small>
+            </div>
+            <div class="field">
+              <label for="modId">Mod ID <span class="req">*</span></label>
+              <input type="text" id="modId" required placeholder="examplemod" pattern="^[a-z][a-z0-9_]{1,63}$" />
+              <small class="hint">Lowercase</small>
+              <small class="error-msg" id="modIdError"></small>
+            </div>
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="mavenGroup">Maven Group <span class="req">*</span></label>
+              <input type="text" id="mavenGroup" required placeholder="com.example.examplemod" />
+              <small class="hint">Package root</small>
+              <small class="error-msg" id="mavenGroupError"></small>
+            </div>
+            <div class="field">
+              <label for="authors">Mod Author(s) <span class="req">*</span></label>
+              <input type="text" id="authors" required placeholder="Author" />
+              <small class="hint">Comma-separated</small>
+              <small class="error-msg" id="authorsError"></small>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="description">Description</label>
+            <textarea id="description" rows="3" placeholder="The description of your mod."></textarea>
+          </div>
+
+          <div class="field">
+            <label for="credits">Credits</label>
+            <input type="text" id="credits" placeholder="" />
+          </div>
+        </section>
+
+        <section class="form-section">
+          <h2>Versioning &amp; License</h2>
+          <div class="field-row">
+            <div class="field">
+              <label for="versionSchema">Versioning Schema</label>
+              <select id="versionSchema">
+                <option value="zerover" selected>ZeroVer</option>
+                <option value="semver">SemVer</option>
+                <option value="calver">CalVer</option>
+                <option value="custom">Custom</option>
+              </select>
+            </div>
+            <div class="field" id="initialVersionField">
+              <label for="initialVersion">Initial Version <span class="req">*</span></label>
+              <input type="text" id="initialVersion" value="0.1.0" placeholder="0.1.0" />
+              <small class="error-msg" id="initialVersionError"></small>
+            </div>
+            <div class="field hidden" id="calverFormatField">
+              <label for="calverFormat">CalVer Format</label>
+              <select id="calverFormat">
+                <option value="YYYY.0M.0D" selected>YYYY.0M.0D</option>
+                <option value="YYYY.MM.DD">YYYY.MM.DD</option>
+                <option value="YY.0M">YY.0M</option>
+                <option value="YY.0M.MICRO">YY.0M.MICRO</option>
+                <option value="YYYY.MINOR">YYYY.MINOR</option>
+                <option value="YYYY.MINOR.MICRO">YYYY.MINOR.MICRO</option>
+                <option value="YYYY.0W">YYYY.0W</option>
+                <option value="custom">Custom</option>
+              </select>
+            </div>
+            <div class="field hidden" id="customVersionField">
+              <label for="customVersion">Custom Version <span class="req">*</span></label>
+              <input type="text" id="customVersion" placeholder="0.1.0" />
+              <small class="error-msg" id="customVersionError"></small>
+            </div>
+          </div>
+
+          <div class="field hidden" id="customCalverField">
+            <label for="customCalverPattern">CalVer Pattern <span class="req">*</span></label>
+            <input type="text" id="customCalverPattern" placeholder="YY.0M.MICRO" />
+            <small class="hint">Tokens: <code>YYYY</code>, <code>0Y</code>, <code>YY</code>, <code>0M</code>, <code>MM</code>, <code>0W</code>, <code>WW</code>, <code>0D</code>, <code>DD</code>, <code>MAJOR</code>, <code>MINOR</code>, <code>MICRO</code></small>
+            <small class="error-msg" id="customCalverError"></small>
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="licenseId">License</label>
+              <select id="licenseId">
+                <option value="MIT" selected>MIT</option>
+                <option value="CC0-1.0">CC0-1.0</option>
+                <option value="Apache-2.0">Apache-2.0</option>
+                <option value="LGPL-3.0-only">LGPL-3.0-only</option>
+                <option value="GPL-3.0-only">GPL-3.0-only</option>
+                <option value="ARR">All Rights Reserved</option>
+                <option value="Custom">Custom</option>
+              </select>
+            </div>
+            <div class="field hidden" id="customSpdxField">
+              <label for="customLicenseSpdx">Custom SPDX ID <span class="req">*</span></label>
+              <input type="text" id="customLicenseSpdx" placeholder="LicenseRef-Custom" />
+              <small class="error-msg" id="customSpdxError"></small>
+            </div>
+          </div>
+
+          <div class="field hidden" id="customLicenseTextField">
+            <label for="customLicenseText">Custom License Text</label>
+            <textarea id="customLicenseText" rows="4" placeholder="Paste your custom LICENSE text here..."></textarea>
+          </div>
+        </section>
+
+        <section class="form-section">
+          <h2>Links</h2>
+          <div class="field">
+            <label for="homepage">Homepage URL</label>
+            <input type="url" id="homepage" placeholder="https://example.com" />
+            <small class="error-msg" id="homepageError"></small>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label for="sources">Sources / GitHub URL</label>
+              <input type="url" id="sources" placeholder="https://github.com/Author/examplemod" />
+              <small class="error-msg" id="sourcesError"></small>
+            </div>
+            <div class="field">
+              <label for="issues">Issues URL</label>
+              <input type="url" id="issues" placeholder="https://github.com/Author/examplemod/issues" />
+              <small class="error-msg" id="issuesError"></small>
+            </div>
+          </div>
+        </section>
+
+        <section class="form-section">
+          <h2>Advanced Options</h2>
+          <div class="checkbox-field">
+            <label class="checkbox-label" for="useKotlin">
+              <input type="checkbox" id="useKotlin" />
+              <span>Kotlin Programming Language</span>
+            </label>
+            <small class="hint checkbox-hint">Kotlin is a alternative programming language that can be used to develop mods.</small>
+          </div>
+          <div class="checkbox-field">
+            <label class="checkbox-label" for="useKotlinDsl">
+              <input type="checkbox" id="useKotlinDsl" />
+              <span>Kotlin Build Script</span>
+            </label>
+            <small class="hint checkbox-hint">The Gradle build script will use the Kotlin programming language instead of Groovy.</small>
+          </div>
+        </section>
+      </form>
+
+      <aside class="card preview-card">
+        <h2>Live Preview</h2>
+        <dl class="preview-list">
+          <div>
+            <dt>Archive Filename</dt>
+            <dd><code id="prevArchive">examplemod-26.3.zip</code></dd>
+          </div>
+          <div>
+            <dt>Initial Version</dt>
+            <dd><code id="prevVersion">0.1.0</code></dd>
+          </div>
+          <div>
+            <dt>Package Path</dt>
+            <dd><code id="prevPackagePath">src/main/java/com/example/examplemod/</code></dd>
+          </div>
+          <div>
+            <dt>Entrypoint Class</dt>
+            <dd><code id="prevEntrypoint">com.example.examplemod.ExampleMod</code></dd>
+          </div>
+          <div>
+            <dt>Mixin Configs</dt>
+            <dd><code id="prevMixins">examplemod.mixins.json, examplemod.fabric.mixins.json, examplemod.neoforge.mixins.json</code></dd>
+          </div>
+          <div>
+            <dt>Fabric Authors</dt>
+            <dd><code id="prevFabricAuthors">["Author"]</code></dd>
+          </div>
+          <div>
+            <dt>NeoForge Authors</dt>
+            <dd><code id="prevNeoforgeAuthors">Author</code></dd>
+          </div>
+          <div>
+            <dt>Description</dt>
+            <dd class="preview-multiline" id="prevDescription">—</dd>
+          </div>
+          <div>
+            <dt>Credits</dt>
+            <dd id="prevCredits">—</dd>
+          </div>
+          <div>
+            <dt>License SPDX</dt>
+            <dd><code id="prevLicense">MIT</code></dd>
+          </div>
+          <div>
+            <dt>Language</dt>
+            <dd><code id="prevLanguage">Java</code></dd>
+          </div>
+          <div>
+            <dt>Build Script</dt>
+            <dd><code id="prevBuildScript">Groovy</code></dd>
+          </div>
+        </dl>
+
+        <div class="progress-box hidden" id="progressBox">
+          <div class="progress-bar-track">
+            <div class="progress-bar-fill" id="progressFill"></div>
+          </div>
+          <p class="progress-text" id="progressText">Preparing…</p>
+        </div>
+
+        <button type="button" id="generateBtn" class="btn-primary">
+          Download
+        </button>
+        <p class="action-message hidden" id="actionMessage" role="status" aria-live="polite"></p>
+      </aside>
+    </main>
+  </div>
+</body>
+</html>
