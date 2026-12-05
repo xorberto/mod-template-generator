@@ -90,6 +90,11 @@
   let modIdManuallyEdited = false;
   let mavenGroupManuallyEdited = false;
   let initialVersionManuallyEdited = false;
+  let branchMetadata = {};
+
+  function isDefaultTemplateRepo() {
+    return repoInfo.owner === DEFAULT_TEMPLATE_OWNER && repoInfo.repo === DEFAULT_TEMPLATE_REPO;
+  }
 
   function detectRepos() {
     const params = new URLSearchParams(window.location.search);
@@ -507,27 +512,51 @@
     }
   }
 
+  function updateLoaderAvailability() {
+    const meta = branchMetadata[activeBranch()];
+    const available = Array.isArray(meta?.loaders) ? meta.loaders : null;
+    const mapping = [
+      ["neoforge", els.loaderNeoforge],
+      ["forge", els.loaderForge],
+      ["fabric", els.loaderFabric],
+    ];
+    for (const [name, inputEl] of mapping) {
+      if (available) {
+        const supported = available.includes(name);
+        inputEl.disabled = !supported;
+        if (!supported) {
+          inputEl.checked = false;
+        }
+      } else {
+        inputEl.disabled = false;
+      }
+    }
+  }
+
   async function loadBranchesFromStaticManifest() {
     const resp = await fetch(`./branches.json?t=${Date.now()}`);
     if (!resp.ok) return null;
     const data = await resp.json();
     const list = Array.isArray(data?.branches) ? data.branches : [];
     const cleaned = sortBranchesDesc(list.filter((n) => typeof n === "string" && n && n !== "gh-pages"));
-    return cleaned.length ? cleaned : null;
+    if (!cleaned.length) return null;
+    const metadata = data && typeof data.metadata === "object" && data.metadata ? data.metadata : {};
+    return { branches: cleaned, metadata };
   }
 
   async function loadBranches() {
     els.branchHint.textContent = "";
-    const isDefaultRepo =
-      repoInfo.owner === DEFAULT_TEMPLATE_OWNER && repoInfo.repo === DEFAULT_TEMPLATE_REPO;
+    const isDefaultRepo = isDefaultTemplateRepo();
     const cached = readCachedBranches();
 
     if (isDefaultRepo) {
       try {
-        const staticNames = await loadBranchesFromStaticManifest();
-        if (staticNames) {
-          populateBranchSelect(staticNames);
-          writeCachedBranches(staticNames);
+        const manifest = await loadBranchesFromStaticManifest();
+        if (manifest) {
+          branchMetadata = manifest.metadata;
+          populateBranchSelect(manifest.branches);
+          writeCachedBranches(manifest.branches);
+          updateLoaderAvailability();
           updatePreview();
           return;
         }
@@ -537,6 +566,7 @@
       if (cached && cached.names.length) {
         populateBranchSelect(cached.names);
       }
+      updateLoaderAvailability();
       updatePreview();
       return;
     }
@@ -698,6 +728,24 @@
     return filesMap;
   }
 
+  async function fetchLocalTemplateZip(branch) {
+    if (!isDefaultTemplateRepo()) return null;
+    const meta = branchMetadata[branch];
+    const safeName = branch.replace(/\//g, "__");
+    const archiveRel = (meta && typeof meta.archive === "string" && meta.archive) ? meta.archive : `templates/${safeName}.zip`;
+    const cacheTag = encodeURIComponent((meta && meta.sha) ? meta.sha : String(Date.now()));
+    setProgress(20, `Downloading template archive for '${branch}'…`);
+    try {
+      const resp = await fetch(`./${archiveRel}?v=${cacheTag}`);
+      if (!resp.ok) return null;
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      setProgress(75, `Downloaded template archive for '${branch}'.`);
+      return buf;
+    } catch (_) {
+      return null;
+    }
+  }
+
   async function handleGenerate() {
     if (fatalError) {
       setActionError(fatalError);
@@ -719,7 +767,8 @@
     try {
       setProgress(4, "Loading transformation engine…");
       await ensureCoreModuleLoaded();
-      const filesMap = await fetchBranchFiles(branch);
+      const cachedZipBytes = await fetchLocalTemplateZip(branch);
+      const filesMap = cachedZipBytes ? null : await fetchBranchFiles(branch);
 
       setProgress(85, "Transforming template files…");
       const configPayload = {
@@ -748,15 +797,28 @@
         exclude_generator_files: true,
       };
 
-      const pyFiles = pyodideInstance.globals.get("dict")();
-      for (const [path, bytes] of filesMap.entries()) {
-        pyFiles.set(path, pyodideInstance.toPy(bytes));
-      }
-      pyodideInstance.globals.set("_input_files", pyFiles);
+      let pyResult;
       pyodideInstance.globals.set("_config_json", JSON.stringify(configPayload));
       pyodideInstance.globals.set("_root_dir", modId);
 
-      const pyResult = await pyodideInstance.runPythonAsync(`
+      if (cachedZipBytes) {
+        pyodideInstance.globals.set("_template_zip", pyodideInstance.toPy(cachedZipBytes));
+        pyResult = await pyodideInstance.runPythonAsync(`
+import json
+import core
+
+_cfg = json.loads(_config_json)
+_files = core.zip_bytes_to_files(bytes(_template_zip), strip_top_dir=True)
+_zip_bytes, _summary = core.transform_and_zip(_files, _cfg, root_dir=_root_dir)
+(_zip_bytes, json.dumps(_summary))
+`);
+      } else {
+        const pyFiles = pyodideInstance.globals.get("dict")();
+        for (const [path, bytes] of filesMap.entries()) {
+          pyFiles.set(path, pyodideInstance.toPy(bytes));
+        }
+        pyodideInstance.globals.set("_input_files", pyFiles);
+        pyResult = await pyodideInstance.runPythonAsync(`
 import json
 import core
 
@@ -765,6 +827,7 @@ _files = {k: bytes(v) for k, v in _input_files.items()}
 _zip_bytes, _summary = core.transform_and_zip(_files, _cfg, root_dir=_root_dir)
 (_zip_bytes, json.dumps(_summary))
 `);
+      }
 
       const [zipPyProxy, summaryJson] = pyResult.toJs();
       const zipUint8 = new Uint8Array(zipPyProxy);
@@ -856,8 +919,14 @@ _zip_bytes, _summary = core.transform_and_zip(_files, _cfg, root_dir=_root_dir)
     updatePreview();
   });
 
+  els.branchSelect.addEventListener("change", () => {
+    updateLoaderAvailability();
+    clearActionState();
+    validateForm();
+    updatePreview();
+  });
+
   for (const inputEl of [
-    els.branchSelect,
     els.loaderNeoforge,
     els.loaderForge,
     els.loaderFabric,

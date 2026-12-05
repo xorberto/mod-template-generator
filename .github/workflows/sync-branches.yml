@@ -13,17 +13,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Fetch branches from xorberto/mod-template
+      - name: Fetch branches and cache template archives from xorberto/mod-template
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python3 - <<'PY'
+          import io
           import json
           import os
+          from pathlib import Path
           import re
+          import urllib.parse
           import urllib.request
+          import zipfile
 
-          url = "https://api.github.com/repos/xorberto/mod-template/branches?per_page=100"
+          repo = "xorberto/mod-template"
+          supported_loaders = ("neoforge", "forge", "fabric")
           headers = {
               "Accept": "application/vnd.github+json",
               "User-Agent": "mod-template-generator-sync/1.0",
@@ -32,39 +37,115 @@ jobs:
           if token:
               headers["Authorization"] = f"Bearer {token}"
 
-          req = urllib.request.Request(url, headers=headers)
-          with urllib.request.urlopen(req, timeout=30) as resp:
-              data = json.loads(resp.read().decode("utf-8"))
+          def http_get(url: str) -> bytes:
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  return resp.read()
+
+          data = json.loads(
+              http_get(f"https://api.github.com/repos/{repo}/branches?per_page=100").decode("utf-8")
+          )
 
           def sort_key(name: str):
               parts = re.findall(r"\d+", name)
               return (1, tuple(int(p) for p in parts), name) if parts else (0, (), name)
 
-          branches = [
-              b["name"]
+          branch_entries = [
+              b
               for b in data
               if isinstance(b, dict)
               and isinstance(b.get("name"), str)
               and b["name"] != "gh-pages"
+              and isinstance(b.get("commit"), dict)
+              and isinstance(b["commit"].get("sha"), str)
           ]
-          branches.sort(key=sort_key, reverse=True)
-          if not branches:
-              raise SystemExit("No branches returned from xorberto/mod-template")
+          branch_entries.sort(key=lambda b: sort_key(b["name"]), reverse=True)
+          if not branch_entries:
+              raise SystemExit(f"No branches returned from {repo}")
 
-          with open("docs/branches.json", "w", encoding="utf-8") as fh:
-              json.dump({"branches": branches}, fh, indent=2)
+          branches_json_path = Path("docs/branches.json")
+          existing_metadata = {}
+          if branches_json_path.is_file():
+              try:
+                  existing_metadata = json.loads(
+                      branches_json_path.read_text(encoding="utf-8")
+                  ).get("metadata", {})
+              except Exception:
+                  existing_metadata = {}
+
+          templates_dir = Path("docs/templates")
+          templates_dir.mkdir(parents=True, exist_ok=True)
+
+          def detect_loaders_from_zip(zip_bytes: bytes) -> list[str]:
+              found = set()
+              with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+                  names = [info.filename for info in zf.infolist() if not info.is_dir()]
+                  top_prefix = ""
+                  if names:
+                      first_parts = {n.split("/", 1)[0] for n in names if "/" in n}
+                      if len(first_parts) == 1 and all("/" in n for n in names):
+                          top_prefix = next(iter(first_parts)) + "/"
+                  for n in names:
+                      rel = n[len(top_prefix):] if top_prefix and n.startswith(top_prefix) else n
+                      for loader in supported_loaders:
+                          if rel.startswith(f"{loader}/"):
+                              found.add(loader)
+              return [l for l in supported_loaders if l in found]
+
+          branches = []
+          metadata = {}
+          active_archives = set()
+
+          for entry in branch_entries:
+              branch = entry["name"]
+              sha = entry["commit"]["sha"]
+              safe_name = branch.replace("/", "__")
+              archive_rel = f"templates/{safe_name}.zip"
+              archive_disk = Path("docs") / archive_rel
+              active_archives.add(archive_disk.name)
+
+              prev = existing_metadata.get(branch, {})
+              if (
+                  isinstance(prev, dict)
+                  and prev.get("sha") == sha
+                  and isinstance(prev.get("loaders"), list)
+                  and prev.get("archive") == archive_rel
+                  and archive_disk.is_file()
+              ):
+                  loaders = prev["loaders"]
+              else:
+                  encoded_branch = urllib.parse.quote(branch, safe="/")
+                  zip_url = f"https://codeload.github.com/{repo}/zip/refs/heads/{encoded_branch}"
+                  zip_bytes = http_get(zip_url)
+                  archive_disk.write_bytes(zip_bytes)
+                  loaders = detect_loaders_from_zip(zip_bytes)
+
+              branches.append(branch)
+              metadata[branch] = {
+                  "sha": sha,
+                  "loaders": loaders,
+                  "archive": archive_rel,
+              }
+
+          for existing_zip in templates_dir.glob("*.zip"):
+              if existing_zip.name not in active_archives:
+                  existing_zip.unlink()
+
+          with branches_json_path.open("w", encoding="utf-8") as fh:
+              json.dump({"branches": branches, "metadata": metadata}, fh, indent=2)
               fh.write("\n")
           print("Synced branches:", branches)
+          print("Metadata:", json.dumps(metadata, indent=2))
           PY
 
-      - name: Commit updated branches.json if changed
+      - name: Commit updated branches.json and cached templates if changed
         run: |
-          if git diff --quiet docs/branches.json; then
-            echo "No branch changes."
+          git add docs/branches.json docs/templates
+          if git diff --cached --quiet; then
+            echo "No branch or template changes."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/branches.json
-          git commit -m "Sync template branches"
+          git commit -m "Sync template branches and cached archives"
           git push

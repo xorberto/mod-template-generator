@@ -207,6 +207,15 @@ textarea.invalid {
   border-color: var(--danger);
 }
 
+.loader-option:has(input:disabled) {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.loader-option input:disabled {
+  cursor: not-allowed;
+}
+
 .error-msg {
   margin-top: 0.25rem;
   color: var(--danger);

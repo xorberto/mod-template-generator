@@ -1,5 +1,16 @@
 {
   "branches": [
     "26.3"
-  ]
+  ],
+  "metadata": {
+    "26.3": {
+      "sha": "9494bed10015b7dc88eae72723e2b43bbbe5ce68",
+      "loaders": [
+        "neoforge",
+        "forge",
+        "fabric"
+      ],
+      "archive": "templates/26.3.zip"
+    }
+  }
 }
