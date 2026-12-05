@@ -243,6 +243,58 @@ def _prompt_choice(label: str, options: list[str], default_index: int = 0) -> st
         print(f"  Invalid choice. Enter a number between 1 and {len(options)}.")
 
 
+def _prompt_multi_choice(
+    label: str,
+    options: list[tuple[str, str]],
+    default_values: list[str],
+) -> list[str]:
+    print(f"\n{label} (comma-separated numbers or names):")
+    for idx, (val, display) in enumerate(options, start=1):
+        marker = " [default]" if val in default_values else ""
+        print(f"  {idx}. {display}{marker}")
+    default_nums = ",".join(
+        str(idx) for idx, (val, _) in enumerate(options, start=1) if val in default_values
+    )
+    by_name = {val.lower(): val for val, _ in options}
+    by_display = {display.lower(): val for val, display in options}
+    while True:
+        raw = input(f"Select [{default_nums}]: ").strip()
+        if not raw:
+            return list(default_values)
+        selected: list[str] = []
+        invalid: list[str] = []
+        for token in raw.split(","):
+            tok = token.strip()
+            if not tok:
+                continue
+            if tok.isdigit():
+                num = int(tok)
+                if 1 <= num <= len(options):
+                    val = options[num - 1][0]
+                    if val not in selected:
+                        selected.append(val)
+                    continue
+            low = tok.lower()
+            if low in by_name:
+                val = by_name[low]
+                if val not in selected:
+                    selected.append(val)
+                continue
+            if low in by_display:
+                val = by_display[low]
+                if val not in selected:
+                    selected.append(val)
+                continue
+            invalid.append(tok)
+        if invalid:
+            print(f"  Invalid selection(s): {', '.join(invalid)}.")
+            continue
+        if not selected:
+            print("  Please select at least one option.")
+            continue
+        return selected
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Initialize a multi-loader Minecraft mod from mod-template."
@@ -323,7 +375,25 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--homepage", default="", help="Optional homepage URL.")
     parser.add_argument("--sources", default="", help="Optional sources/GitHub URL.")
     parser.add_argument("--issues", default="", help="Optional issues URL.")
-    parser.add_argument("--update-json-url", default="", help="Optional NeoForge update checker JSON URL.")
+    parser.add_argument("--update-json-url", default="", help="Optional NeoForge/Forge update checker JSON URL.")
+    parser.add_argument(
+        "--loaders",
+        default="",
+        help="Comma-separated mod loaders to include: neoforge, forge, fabric (default: neoforge,fabric).",
+    )
+    cb_group = parser.add_mutually_exclusive_group()
+    cb_group.add_argument(
+        "--config-builder",
+        dest="use_config_builder",
+        action="store_true",
+        help="Include xorberto/config-builder for commented .properties configs.",
+    )
+    cb_group.add_argument(
+        "--no-config-builder",
+        dest="no_config_builder",
+        action="store_true",
+        help="Exclude xorberto/config-builder (default).",
+    )
     parser.add_argument("--kotlin", dest="use_kotlin", action="store_true", help="Use Kotlin programming language.")
     parser.add_argument("--no-kotlin", dest="no_kotlin", action="store_true", help="Use Java programming language.")
     parser.add_argument("--kotlin-dsl", dest="use_kotlin_dsl", action="store_true", help="Use Kotlin DSL (.gradle.kts) build scripts.")
@@ -387,10 +457,29 @@ def _gather_config(
         sources = args.sources.strip() or inferred_urls[1]
         issues = args.issues.strip() or inferred_urls[2]
         update_json_url = args.update_json_url.strip()
+        loaders = (
+            core.parse_loaders(args.loaders)
+            if args.loaders.strip()
+            else list(core.DEFAULT_LOADERS)
+        )
+        use_config_builder = bool(args.use_config_builder and not args.no_config_builder)
         use_kotlin = bool(args.use_kotlin and not args.no_kotlin)
         use_kotlin_dsl = bool(args.use_kotlin_dsl and not args.no_kotlin_dsl)
     else:
         print("\n=== Mod Configuration ===")
+        if args.loaders.strip():
+            loaders = core.parse_loaders(args.loaders)
+            loader_err = core.validate_loaders(loaders)
+            if loader_err:
+                raise ValueError(loader_err)
+        else:
+            loaders = core.parse_loaders(
+                _prompt_multi_choice(
+                    "Mod Loaders",
+                    [("neoforge", "NeoForge"), ("forge", "Forge"), ("fabric", "Fabric")],
+                    list(core.DEFAULT_LOADERS),
+                )
+            )
         mod_name = (
             args.mod_name.strip()
             if args.mod_name.strip() and not core.validate_mod_name(args.mod_name)
@@ -512,6 +601,16 @@ def _gather_config(
             default="",
             validator=lambda v: core.validate_url(v, "Update JSON URL"),
         )
+        if args.use_config_builder:
+            use_config_builder = True
+        elif args.no_config_builder:
+            use_config_builder = False
+        else:
+            use_config_builder = _prompt_yes_no(
+                "Include Config Builder (commented .properties config library)?",
+                default=False,
+            )
+
         if args.use_kotlin:
             use_kotlin = True
         elif args.no_kotlin:
@@ -545,6 +644,8 @@ def _gather_config(
         sources=sources,
         issues=issues,
         update_json_url=update_json_url,
+        loaders=loaders,
+        use_config_builder=use_config_builder,
         use_kotlin=use_kotlin,
         use_kotlin_dsl=use_kotlin_dsl,
         exclude_generator_files=True,
@@ -561,6 +662,9 @@ def _print_preview(result, audit_findings: list[str], config) -> None:
     print(f"  Mod ID:        {config.mod_id}")
     print(f"  Version:       {result.resolved_version}")
     print(f"  Minecraft:     {result.minecraft_version}")
+    layout_mode = "Single-loader" if len(config.loaders) == 1 else "Multi-loader"
+    print(f"  Mod Loaders:   {', '.join(config.loaders)} ({layout_mode})")
+    print(f"  ConfigBuilder: {'Enabled' if config.use_config_builder else 'Disabled'}")
     print(f"  Maven Group:   {config.maven_group}")
     print(f"  Main Class:    {config.main_class}")
     print(f"  Authors:       {', '.join(config.authors)}")
@@ -610,6 +714,17 @@ def _apply_in_place(root: Path, orig_files: dict[str, bytes], result, delete_gen
                 staged = stage_dir / old_rel
                 staged.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(old_path), str(staged))
+
+        for orig_rel in orig_files:
+            if orig_rel in result.files:
+                continue
+            if not delete_generator and (
+                orig_rel == "init.py" or orig_rel.startswith(("generator/", "docs/", "__pycache__/"))
+            ):
+                continue
+            orig_path = root / orig_rel
+            if orig_path.is_file() or orig_path.is_symlink():
+                orig_path.unlink()
 
         for rel_path, content in result.files.items():
             dest = root / rel_path

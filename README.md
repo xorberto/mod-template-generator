@@ -19,8 +19,8 @@ Use the live GitHub Pages generator in your browser:
 
 👉 **[https://xorberto.github.io/mod-template-generator/](https://xorberto.github.io/mod-template-generator/)**
 
-1. Pick your target **Minecraft Version**.
-2. Enter your Mod Name, Author(s), Maven Group, License, Versioning Schema, and more.
+1. Pick your target **Minecraft Version** and **Mod Loaders** (any combination of NeoForge, Forge, and Fabric; single-loader selections generate a flattened standalone project).
+2. Enter your Mod Name, Author(s), Maven Group, License, Versioning Schema, and optional features (Config Builder, Kotlin, Kotlin DSL).
 3. Click **Download** to download a clean, ready-to-build `<mod-id>-<mc-version>.zip`.
 
 ---
@@ -60,6 +60,7 @@ python3 /path/to/mod-template-generator/init.py
 ```bash
 python3 init.py --non-interactive \
   --branch 26.3 \
+  --loaders neoforge,forge,fabric \
   --mod-name "ExampleMod" \
   --authors "Author" \
   --maven-group "com.example.examplemod" \
@@ -75,4 +76,4 @@ python3 init.py --non-interactive \
 ./gradlew build
 ```
 
-Built jars are output to `fabric/build/libs/` and `neoforge/build/libs/`.
+Built jars are output to `<loader>/build/libs/` for multi-loader projects (`neoforge/`, `forge/`, `fabric/`), or `build/libs/` for single-loader projects.

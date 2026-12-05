@@ -21,6 +21,25 @@
             </select>
             <small class="hint" id="branchHint"></small>
           </div>
+          <div class="field">
+            <label>Mod Loaders <span class="req">*</span></label>
+            <div class="loader-options" id="loaderOptions">
+              <label class="loader-option" for="loaderNeoforge">
+                <input type="checkbox" id="loaderNeoforge" value="neoforge" checked />
+                <span>NeoForge</span>
+              </label>
+              <label class="loader-option" for="loaderForge">
+                <input type="checkbox" id="loaderForge" value="forge" />
+                <span>Forge</span>
+              </label>
+              <label class="loader-option" for="loaderFabric">
+                <input type="checkbox" id="loaderFabric" value="fabric" checked />
+                <span>Fabric</span>
+              </label>
+            </div>
+            <small class="hint">Select one for a standalone single-loader project, or multiple for a shared multi-loader setup.</small>
+            <small class="error-msg" id="loadersError"></small>
+          </div>
         </section>
 
         <section class="form-section">
@@ -147,7 +166,7 @@
             <div class="field">
               <label for="updateJsonUrl">Update JSON URL</label>
               <input type="url" id="updateJsonUrl" placeholder="https://example.com/updates.json" />
-              <small class="hint">NeoForge update checker</small>
+              <small class="hint">NeoForge / Forge update checker</small>
               <small class="error-msg" id="updateJsonUrlError"></small>
             </div>
           </div>
@@ -167,6 +186,13 @@
 
         <section class="form-section">
           <h2>Advanced Options</h2>
+          <div class="checkbox-field">
+            <label class="checkbox-label" for="useConfigBuilder">
+              <input type="checkbox" id="useConfigBuilder" />
+              <span>Config Builder</span>
+            </label>
+            <small class="hint checkbox-hint">Includes <code>xorberto/config-builder</code>, a lightweight Java library for commented <code>.properties</code> config files with typed entries, validation, and migrations.</small>
+          </div>
           <div class="checkbox-field">
             <label class="checkbox-label" for="useKotlin">
               <input type="checkbox" id="useKotlin" />
@@ -196,6 +222,10 @@
             <dd><code id="prevVersion">0.1.0</code></dd>
           </div>
           <div>
+            <dt>Mod Loaders</dt>
+            <dd><code id="prevLoaders">NeoForge, Fabric</code></dd>
+          </div>
+          <div>
             <dt>Package Path</dt>
             <dd><code id="prevPackagePath">src/main/java/com/example/examplemod/</code></dd>
           </div>
@@ -207,12 +237,12 @@
             <dt>Mixin Configs</dt>
             <dd><code id="prevMixins">examplemod.mixins.json, examplemod.fabric.mixins.json, examplemod.neoforge.mixins.json</code></dd>
           </div>
-          <div>
+          <div id="prevFabricAuthorsRow">
             <dt>Fabric Authors</dt>
             <dd><code id="prevFabricAuthors">["Author"]</code></dd>
           </div>
-          <div>
-            <dt>NeoForge Authors</dt>
+          <div id="prevNeoforgeAuthorsRow">
+            <dt id="prevNeoforgeAuthorsLabel">NeoForge Authors</dt>
             <dd><code id="prevNeoforgeAuthors">Author</code></dd>
           </div>
           <div>
@@ -226,6 +256,10 @@
           <div>
             <dt>License SPDX</dt>
             <dd><code id="prevLicense">MIT</code></dd>
+          </div>
+          <div>
+            <dt>Config Builder</dt>
+            <dd><code id="prevConfigBuilder">Disabled</code></dd>
           </div>
           <div>
             <dt>Language</dt>

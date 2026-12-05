@@ -15,6 +15,9 @@ import re
 from typing import Any
 import zipfile
 
+SUPPORTED_LOADERS = ("neoforge", "forge", "fabric")
+DEFAULT_LOADERS = ("neoforge", "fabric")
+
 SUPPORTED_VERSION_SCHEMAS = ("zerover", "semver", "calver", "custom")
 
 CALVER_PRESETS = (
@@ -195,7 +198,8 @@ _GPL_3_0_ONLY_TEXT = "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n\nCop
 _DEFAULT_KOTLIN_VERSIONS = {
     "kotlin_version": "2.4.21",
     "fabric_language_kotlin_version": "1.14.2+kotlin.2.4.21",
-    "kotlin_for_forge_version": "6.5.0",
+    "kotlin_for_neoforge_version": "6.5.0",
+    "kotlin_for_forge_version": "6.4.0",
     "kotlin_for_forge_loader_range": "[6,)",
 }
 
@@ -270,6 +274,48 @@ def parse_authors(authors: str | list[str] | tuple[str, ...]) -> list[str]:
     else:
         items = list(authors)
     return [item.strip() for item in items if item and item.strip()]
+
+
+def parse_loaders(loaders: str | list[str] | tuple[str, ...]) -> list[str]:
+    """Parse loader names into a deduplicated list ordered by SUPPORTED_LOADERS."""
+    if isinstance(loaders, str):
+        raw_items = loaders.split(",")
+    else:
+        raw_items = list(loaders)
+    cleaned = [str(item).strip().lower() for item in raw_items if str(item).strip()]
+    order_index = {name: idx for idx, name in enumerate(SUPPORTED_LOADERS)}
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in cleaned:
+        if item not in seen:
+            seen.add(item)
+            deduped.append(item)
+    deduped.sort(key=lambda name: (order_index.get(name, len(SUPPORTED_LOADERS)), name))
+    return deduped
+
+
+def validate_loaders(loaders: list[str]) -> str | None:
+    """Return an error string if loaders selection is invalid, else None."""
+    if not loaders:
+        return "At least one Mod Loader must be selected."
+    unsupported = [item for item in loaders if item not in SUPPORTED_LOADERS]
+    if unsupported:
+        return (
+            f"Unsupported mod loader(s): {', '.join(unsupported)}. "
+            f"Expected a subset of: {', '.join(SUPPORTED_LOADERS)}."
+        )
+    return None
+
+
+def detect_available_loaders(files: dict[str, bytes]) -> list[str]:
+    """Detect which loader subprojects exist in a template file map."""
+    found: set[str] = set()
+    for raw_path in files:
+        rel = _normalize_rel_path(raw_path)
+        for loader in SUPPORTED_LOADERS:
+            if rel.startswith(f"{loader}/"):
+                found.add(loader)
+    return [loader for loader in SUPPORTED_LOADERS if loader in found]
 
 
 def format_calver(pattern: str, today: datetime.date | None = None) -> str:
@@ -499,6 +545,8 @@ class TemplateConfig:
     sources: str = ""
     issues: str = ""
     update_json_url: str = ""
+    loaders: list[str] = field(default_factory=lambda: list(DEFAULT_LOADERS))
+    use_config_builder: bool = False
     use_kotlin: bool = False
     use_kotlin_dsl: bool = False
     exclude_generator_files: bool = True
@@ -508,6 +556,7 @@ class TemplateConfig:
     def __post_init__(self) -> None:
         if not self.main_class.strip():
             self.main_class = derive_main_class(self.mod_name) or "ExampleMod"
+        self.loaders = parse_loaders(self.loaders)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TemplateConfig:
@@ -521,6 +570,13 @@ class TemplateConfig:
 
         year_raw = data.get("year")
         parsed_year = int(year_raw) if year_raw not in (None, "") else None
+
+        loaders_raw = data.get("loaders")
+        parsed_loaders = (
+            list(DEFAULT_LOADERS)
+            if loaders_raw is None
+            else parse_loaders(loaders_raw)
+        )
 
         return cls(
             mod_name=str(data.get("mod_name", "")).strip(),
@@ -541,6 +597,8 @@ class TemplateConfig:
             sources=str(data.get("sources", "")).strip(),
             issues=str(data.get("issues", "")).strip(),
             update_json_url=str(data.get("update_json_url", "")).strip(),
+            loaders=parsed_loaders,
+            use_config_builder=bool(data.get("use_config_builder", False)),
             use_kotlin=bool(data.get("use_kotlin", False)),
             use_kotlin_dsl=bool(data.get("use_kotlin_dsl", False)),
             exclude_generator_files=bool(data.get("exclude_generator_files", True)),
@@ -561,6 +619,7 @@ class TemplateConfig:
             validate_url(self.sources, "Sources URL"),
             validate_url(self.issues, "Issues URL"),
             validate_url(self.update_json_url, "Update JSON URL"),
+            validate_loaders(self.loaders),
         ):
             if err:
                 errors.append(err)
@@ -608,6 +667,8 @@ class TransformResult:
     resolved_version: str = ""
     resolved_license_spdx: str = ""
     minecraft_version: str = ""
+    loaders: list[str] = field(default_factory=list)
+    use_config_builder: bool = False
     template_metadata: dict[str, str] = field(default_factory=dict)
 
     def summary_dict(self) -> dict[str, Any]:
@@ -616,6 +677,8 @@ class TransformResult:
             "resolved_version": self.resolved_version,
             "resolved_license_spdx": self.resolved_license_spdx,
             "minecraft_version": self.minecraft_version,
+            "loaders": list(self.loaders),
+            "use_config_builder": self.use_config_builder,
             "total_files": len(self.files),
             "renamed_paths": [list(pair) for pair in self.renamed_paths],
             "removed_paths": list(self.removed_paths),
@@ -714,6 +777,18 @@ def detect_template_metadata(files: dict[str, bytes]) -> dict[str, str]:
                     meta["old_main_class"] = ep_val.rsplit(".", 1)[-1]
         except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
             pass
+    else:
+        for path in sorted(normalized):
+            if re.match(r"^(?:neoforge|forge)/src/main/(?:java|kotlin)/.+\.(?:java|kt)$", path):
+                try:
+                    src = normalized[path].decode("utf-8")
+                    if "@Mod(" in src:
+                        m_cls = re.search(r"\b(?:public\s+)?(?:class|object)\s+([A-Za-z_][A-Za-z0-9_]*)", src)
+                        if m_cls:
+                            meta["old_main_class"] = m_cls.group(1)
+                            break
+                except UnicodeDecodeError:
+                    pass
 
     for settings_name in ("settings.gradle", "settings.gradle.kts"):
         if settings_name in normalized:
@@ -1157,6 +1232,10 @@ def _generate_readme(
     resolved_version: str,
     resolved_spdx: str,
 ) -> str:
+    selected_loaders = parse_loaders(config.loaders)
+    loader_labels = {"neoforge": "NeoForge", "forge": "Forge", "fabric": "Fabric"}
+    loaders_display = ", ".join(loader_labels.get(l, l) for l in selected_loaders)
+
     lines: list[str] = [f"# {config.mod_name}", ""]
     if config.description.strip():
         lines.extend([config.description.strip(), ""])
@@ -1169,6 +1248,7 @@ def _generate_readme(
             f"- **Mod ID:** `{config.mod_id}`",
             f"- **Version:** `{resolved_version}`",
             f"- **Minecraft:** `{mc_version}`",
+            f"- **Mod Loader(s):** {loaders_display}",
             f"- **Author(s):** {authors_str}",
             f"- **License:** `{resolved_spdx}`",
             "",
@@ -1186,6 +1266,15 @@ def _generate_readme(
             lines.append(f"- **Issues:** {config.issues}")
         lines.append("")
 
+    if len(selected_loaders) == 1:
+        jars_line = "Built jars are placed in `build/libs/`."
+    else:
+        dirs = [f"`{l}/build/libs/`" for l in selected_loaders]
+        if len(dirs) == 2:
+            jars_line = f"Built jars are placed in {dirs[0]} and {dirs[1]}."
+        else:
+            jars_line = f"Built jars are placed in {', '.join(dirs[:-1])}, and {dirs[-1]}."
+
     lines.extend(
         [
             "## Building",
@@ -1194,7 +1283,7 @@ def _generate_readme(
             "./gradlew build",
             "```",
             "",
-            "Built jars are placed in `fabric/build/libs/` and `neoforge/build/libs/`.",
+            jars_line,
             "",
             "## License",
             "",
@@ -1203,6 +1292,877 @@ def _generate_readme(
         ]
     )
     return "\n".join(lines)
+
+
+def _record_removed(path: str, removed_paths: list[str]) -> None:
+    if path not in removed_paths:
+        removed_paths.append(path)
+
+
+def _record_created(path: str, created_paths: list[str]) -> None:
+    if path not in created_paths:
+        created_paths.append(path)
+
+
+def _record_modified(path: str, modified_paths: list[str]) -> None:
+    if path not in modified_paths:
+        modified_paths.append(path)
+
+
+def _remove_gradle_properties_keys(text: str, keys: set[str]) -> str:
+    eol = _detect_line_ending(text)
+    out_lines: list[str] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if stripped and not stripped.startswith(("#", "!")) and "=" in raw_line:
+            key = raw_line.split("=", 1)[0].strip()
+            if key in keys:
+                continue
+        out_lines.append(raw_line)
+    trailing = eol if text.endswith(("\n", "\r")) else ""
+    return eol.join(out_lines) + trailing
+
+
+def _remove_gradle_properties_sections(text: str, section_prefixes: tuple[str, ...], keys: set[str]) -> str:
+    eol = _detect_line_ending(text)
+    out_lines: list[str] = []
+    skip_section = False
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if any(stripped.startswith(prefix) for prefix in section_prefixes):
+            skip_section = True
+            continue
+        if skip_section:
+            if not stripped:
+                skip_section = False
+                continue
+            if stripped.startswith("#"):
+                continue
+            if "=" in raw_line and raw_line.split("=", 1)[0].strip() in keys:
+                continue
+            skip_section = False
+        if stripped and not stripped.startswith(("#", "!")) and "=" in raw_line:
+            key = raw_line.split("=", 1)[0].strip()
+            if key in keys:
+                continue
+        out_lines.append(raw_line)
+    # Collapse excessive blank lines
+    cleaned: list[str] = []
+    for line in out_lines:
+        if not line.strip() and cleaned and not cleaned[-1].strip():
+            continue
+        cleaned.append(line)
+    trailing = eol if text.endswith(("\n", "\r")) else ""
+    return eol.join(cleaned).rstrip("\r\n") + trailing
+
+
+def _apply_config_builder_toggle(
+    output_files: dict[str, bytes],
+    config: TemplateConfig,
+    removed_paths: list[str],
+    modified_paths: list[str],
+) -> None:
+    if config.use_config_builder:
+        return
+
+    pkg_path = config.maven_group.replace(".", "/")
+    mod_config_path = f"common/src/main/java/{pkg_path}/config/ModConfig.java"
+    if mod_config_path in output_files:
+        output_files.pop(mod_config_path)
+        _record_removed(mod_config_path, removed_paths)
+
+    common_cls_path = f"common/src/main/java/{pkg_path}/CommonClass.java"
+    if common_cls_path in output_files:
+        text = output_files[common_cls_path].decode("utf-8")
+        eol = _detect_line_ending(text)
+        text = re.sub(
+            rf"^import\s+{re.escape(config.maven_group)}\.config\.ModConfig;\r?\n",
+            "",
+            text,
+            flags=re.MULTILINE,
+        )
+        text = re.sub(
+            r"^import\s+io\.github\.xorberto\.configbuilder\.ConfigBuilder;\r?\n",
+            "",
+            text,
+            flags=re.MULTILINE,
+        )
+        text = re.sub(
+            r"^[ \t]*public static ModConfig CONFIG;\r?\n",
+            "",
+            text,
+            flags=re.MULTILINE,
+        )
+        text = re.sub(
+            r"[ \t]*CONFIG\s*=\s*ConfigBuilder\.builder\(ModConfig::new\)[\s\S]*?\.build\(\);\r?\n"
+            r"[ \t]*Constants\.LOG\.info\(\"Loaded config[^\n]*\);\r?\n\r?\n?",
+            "",
+            text,
+        )
+        output_files[common_cls_path] = text.encode("utf-8")
+        _record_modified(common_cls_path, modified_paths)
+
+    if "gradle.properties" in output_files:
+        gp_text = output_files["gradle.properties"].decode("utf-8")
+        gp_text = _remove_gradle_properties_keys(
+            gp_text, {"enable_configbuilder", "configbuilder_version"}
+        )
+        output_files["gradle.properties"] = gp_text.encode("utf-8")
+        _record_modified("gradle.properties", modified_paths)
+
+
+def _prune_multiloader_files(
+    output_files: dict[str, bytes],
+    selected_loaders: list[str],
+    modified_paths: list[str],
+) -> None:
+    has_fabric = "fabric" in selected_loaders
+    has_neoforge = "neoforge" in selected_loaders
+    has_forge = "forge" in selected_loaders
+
+    # 1. settings.gradle
+    if "settings.gradle" in output_files:
+        text = output_files["settings.gradle"].decode("utf-8")
+        if not has_fabric:
+            text = re.sub(
+                r"\s*exclusiveContent\s*\{\s*forRepository\s*\{\s*maven\s*\{[^}]*'Fabric'[^}]*\}\s*\}\s*filter\s*\{[^}]*\}\s*\}",
+                "",
+                text,
+                flags=re.DOTALL,
+            )
+        if not has_forge:
+            text = re.sub(
+                r"\s*maven\s*\{\s*name\s*=\s*'Forge'[^}]*\}",
+                "",
+                text,
+                flags=re.DOTALL,
+            )
+        for loader in SUPPORTED_LOADERS:
+            if loader not in selected_loaders:
+                text = re.sub(
+                    rf"^\s*include\(\s*['\"]{loader}['\"]\s*\)\r?\n?",
+                    "",
+                    text,
+                    flags=re.MULTILINE,
+                )
+        output_files["settings.gradle"] = (text.rstrip() + "\n").encode("utf-8")
+        _record_modified("settings.gradle", modified_paths)
+
+    # 2. Root build.gradle
+    if "build.gradle" in output_files:
+        text = output_files["build.gradle"].decode("utf-8")
+        if not has_fabric:
+            text = re.sub(
+                r"^[ \t]*//[^\n]*fabric-loom[^\n]*\r?\n", "", text, flags=re.MULTILINE | re.IGNORECASE
+            )
+            text = re.sub(
+                r"^[ \t]*id\s+['\"]net\.fabricmc\.fabric-loom['\"][^\n]*\r?\n",
+                "",
+                text,
+                flags=re.MULTILINE,
+            )
+            for key in ("fabric_version", "fabric_api_version", "fabric_loader_version"):
+                text = re.sub(
+                    rf"^[ \t]*'{key}'\s*:[^\n]*\r?\n", "", text, flags=re.MULTILINE
+                )
+        if not has_neoforge:
+            for key in ("neoforge_version", "neoforge_loader_version_range"):
+                text = re.sub(
+                    rf"^[ \t]*'{key}'\s*:[^\n]*\r?\n", "", text, flags=re.MULTILINE
+                )
+        if not has_forge:
+            text = re.sub(
+                r"^[ \t]*//[^\n]*minecraftforge[^\n]*\r?\n", "", text, flags=re.MULTILINE | re.IGNORECASE
+            )
+            text = re.sub(
+                r"^[ \t]*id\s+['\"]net\.minecraftforge\.gradle['\"][^\n]*\r?\n",
+                "",
+                text,
+                flags=re.MULTILINE,
+            )
+            for key in ("forge_version", "forge_loader_version_range"):
+                text = re.sub(
+                    rf"^[ \t]*'{key}'\s*:[^\n]*\r?\n", "", text, flags=re.MULTILINE
+                )
+        output_files["build.gradle"] = text.encode("utf-8")
+        _record_modified("build.gradle", modified_paths)
+
+    # 3. gradle.properties
+    if "gradle.properties" in output_files:
+        gp_text = output_files["gradle.properties"].decode("utf-8")
+        if not has_fabric:
+            gp_text = _remove_gradle_properties_sections(
+                gp_text,
+                ("# Fabric",),
+                {"import_fabric_api", "fabric_api_version", "fabric_loader_version"},
+            )
+        if not has_neoforge:
+            gp_text = _remove_gradle_properties_sections(
+                gp_text,
+                ("# NeoForge",),
+                {"neoforge_version", "neoforge_loader_version_range"},
+            )
+        if not has_forge:
+            gp_text = _remove_gradle_properties_sections(
+                gp_text,
+                ("# Forge",),
+                {"forge_version", "forge_loader_version_range"},
+            )
+        output_files["gradle.properties"] = gp_text.encode("utf-8")
+        _record_modified("gradle.properties", modified_paths)
+
+    # 4. .github/workflows/release.yml
+    rel_path = ".github/workflows/release.yml"
+    if rel_path in output_files:
+        rel_text = output_files[rel_path].decode("utf-8")
+        loader_list = " ".join(selected_loaders)
+        rel_text = re.sub(
+            r"for loader in [^;]+;",
+            f"for loader in {loader_list};",
+            rel_text,
+        )
+        rel_text = re.sub(
+            r"No release jars found in [^\"]+",
+            "No release jars found in " + ", ".join(f"{l}/build/libs" for l in selected_loaders),
+            rel_text,
+        )
+        output_files[rel_path] = rel_text.encode("utf-8")
+        _record_modified(rel_path, modified_paths)
+
+
+def _generate_single_loader_java_entrypoint(
+    loader: str,
+    config: TemplateConfig,
+) -> str:
+    pkg = config.maven_group
+    main_cls = config.main_class
+    cb_imports = (
+        f"import {pkg}.config.ModConfig;\n"
+        "import io.github.xorberto.configbuilder.ConfigBuilder;\n"
+        if config.use_config_builder
+        else ""
+    )
+    cb_field = "    public static ModConfig CONFIG;\n\n" if config.use_config_builder else ""
+
+    if loader == "fabric":
+        cb_init = (
+            '        CONFIG = ConfigBuilder.builder(ModConfig::new)\n'
+            '                .path(FabricLoader.getInstance().getConfigDir().resolve(Constants.MOD_ID + ".properties"))\n'
+            "                .build();\n"
+            '        Constants.LOG.info("Loaded config (enabled={})", CONFIG.enabled.get());\n\n'
+            if config.use_config_builder
+            else ""
+        )
+        return (
+            f"package {pkg};\n\n"
+            f"{cb_imports}"
+            "import net.fabricmc.api.ModInitializer;\n"
+            "import net.fabricmc.loader.api.FabricLoader;\n"
+            "import net.minecraft.core.registries.BuiltInRegistries;\n"
+            "import net.minecraft.world.item.Items;\n\n"
+            f"public class {main_cls} implements ModInitializer {{\n"
+            f"{cb_field}"
+            "    @Override\n"
+            "    public void onInitialize() {\n"
+            f"{cb_init}"
+            '        String env = FabricLoader.getInstance().isDevelopmentEnvironment() ? "development" : "production";\n'
+            '        Constants.LOG.info("Hello from {} on Fabric ({})!", Constants.MOD_NAME, env);\n'
+            '        Constants.LOG.info("The ID for diamonds is {}", BuiltInRegistries.ITEM.getKey(Items.DIAMOND));\n\n'
+            '        if (FabricLoader.getInstance().isModLoaded(Constants.MOD_ID)) {\n'
+            f'            Constants.LOG.info("Hello to {{}}", Constants.MOD_ID);\n'
+            "        }\n"
+            "    }\n"
+            "}\n"
+        )
+
+    if loader == "neoforge":
+        cb_init = (
+            '        CONFIG = ConfigBuilder.builder(ModConfig::new)\n'
+            '                .path(FMLPaths.CONFIGDIR.get().resolve(Constants.MOD_ID + ".properties"))\n'
+            "                .build();\n"
+            '        Constants.LOG.info("Loaded config (enabled={})", CONFIG.enabled.get());\n\n'
+            if config.use_config_builder
+            else ""
+        )
+        return (
+            f"package {pkg};\n\n"
+            f"{cb_imports}"
+            "import net.minecraft.core.registries.BuiltInRegistries;\n"
+            "import net.minecraft.world.item.Items;\n"
+            "import net.neoforged.bus.api.IEventBus;\n"
+            "import net.neoforged.fml.ModList;\n"
+            "import net.neoforged.fml.common.Mod;\n"
+            "import net.neoforged.fml.loading.FMLLoader;\n"
+            "import net.neoforged.fml.loading.FMLPaths;\n\n"
+            "@Mod(Constants.MOD_ID)\n"
+            f"public class {main_cls} {{\n"
+            f"{cb_field}"
+            f"    public {main_cls}(IEventBus eventBus) {{\n"
+            f"{cb_init}"
+            '        String env = !FMLLoader.getCurrent().isProduction() ? "development" : "production";\n'
+            '        Constants.LOG.info("Hello from {} on NeoForge ({})!", Constants.MOD_NAME, env);\n'
+            '        Constants.LOG.info("The ID for diamonds is {}", BuiltInRegistries.ITEM.getKey(Items.DIAMOND));\n\n'
+            "        if (ModList.get().isLoaded(Constants.MOD_ID)) {\n"
+            '            Constants.LOG.info("Hello to {}", Constants.MOD_ID);\n'
+            "        }\n"
+            "    }\n"
+            "}\n"
+        )
+
+    # forge
+    cb_init = (
+        '        CONFIG = ConfigBuilder.builder(ModConfig::new)\n'
+        '                .path(FMLPaths.CONFIGDIR.get().resolve(Constants.MOD_ID + ".properties"))\n'
+        "                .build();\n"
+        '        Constants.LOG.info("Loaded config (enabled={})", CONFIG.enabled.get());\n\n'
+        if config.use_config_builder
+        else ""
+    )
+    return (
+        f"package {pkg};\n\n"
+        f"{cb_imports}"
+        "import net.minecraft.core.registries.BuiltInRegistries;\n"
+        "import net.minecraft.world.item.Items;\n"
+        "import net.minecraftforge.fml.ModList;\n"
+        "import net.minecraftforge.fml.common.Mod;\n"
+        "import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;\n"
+        "import net.minecraftforge.fml.loading.FMLLoader;\n"
+        "import net.minecraftforge.fml.loading.FMLPaths;\n\n"
+        "@Mod(Constants.MOD_ID)\n"
+        f"public class {main_cls} {{\n"
+        f"{cb_field}"
+        f"    public {main_cls}(FMLJavaModLoadingContext context) {{\n"
+        f"{cb_init}"
+        '        String env = !FMLLoader.isProduction() ? "development" : "production";\n'
+        '        Constants.LOG.info("Hello from {} on Forge ({})!", Constants.MOD_NAME, env);\n'
+        '        Constants.LOG.info("The ID for diamonds is {}", BuiltInRegistries.ITEM.getKey(Items.DIAMOND));\n\n'
+        "        if (ModList.isLoaded(Constants.MOD_ID)) {\n"
+        '            Constants.LOG.info("Hello to {}", Constants.MOD_ID);\n'
+        "        }\n"
+        "    }\n"
+        "}\n"
+    )
+
+
+def _flatten_single_loader(
+    output_files: dict[str, bytes],
+    loader: str,
+    config: TemplateConfig,
+    renamed_paths: list[tuple[str, str]],
+    removed_paths: list[str],
+    created_paths: list[str],
+    modified_paths: list[str],
+) -> None:
+    pkg_path = config.maven_group.replace(".", "/")
+    mod_id = config.mod_id
+    main_cls = config.main_class
+
+    # 1. Move/merge sources & resources into root src/main/
+    moves: list[tuple[str, str]] = [
+        (f"common/src/main/java/{pkg_path}/Constants.java", f"src/main/java/{pkg_path}/Constants.java"),
+        (f"common/src/main/java/{pkg_path}/mixin/MixinMinecraft.java", f"src/main/java/{pkg_path}/mixin/MixinMinecraft.java"),
+        (f"{loader}/src/main/java/{pkg_path}/mixin/MixinTitleScreen.java", f"src/main/java/{pkg_path}/mixin/MixinTitleScreen.java"),
+        ("common/src/main/resources/pack.mcmeta", "src/main/resources/pack.mcmeta"),
+    ]
+    if config.use_config_builder:
+        moves.append(
+            (f"common/src/main/java/{pkg_path}/config/ModConfig.java", f"src/main/java/{pkg_path}/config/ModConfig.java")
+        )
+
+    for src_p, dst_p in moves:
+        if src_p in output_files:
+            content = output_files.pop(src_p)
+            if dst_p.endswith("MixinMinecraft.java"):
+                txt = content.decode("utf-8").replace("common mixin!", "mixin!")
+                content = txt.encode("utf-8")
+            output_files[dst_p] = content
+            _record_created(dst_p, created_paths)
+
+    # Copy any assets/ or data/ resources from common or loader into root
+    for prefix in ("common/src/main/resources/", f"{loader}/src/main/resources/"):
+        for path in sorted(list(output_files.keys())):
+            if path.startswith(prefix) and (
+                path.startswith(f"{prefix}assets/") or path.startswith(f"{prefix}data/")
+            ):
+                dst_p = "src/main/resources/" + path[len(prefix):]
+                output_files[dst_p] = output_files.pop(path)
+                _record_created(dst_p, created_paths)
+
+    # 2. Merge common + loader mixins json into src/main/resources/<mod_id>.mixins.json
+    common_mixin_path = f"common/src/main/resources/{mod_id}.mixins.json"
+    loader_mixin_path = f"{loader}/src/main/resources/{mod_id}.{loader}.mixins.json"
+    merged_mixin: dict[str, Any] | None = None
+    if common_mixin_path in output_files:
+        merged_mixin = json.loads(output_files.pop(common_mixin_path).decode("utf-8"))
+    if loader_mixin_path in output_files:
+        loader_mixin = json.loads(output_files.pop(loader_mixin_path).decode("utf-8"))
+        if merged_mixin is None:
+            merged_mixin = loader_mixin
+        else:
+            for section in ("mixins", "client", "server"):
+                base_list = list(merged_mixin.get(section, []))
+                for item in loader_mixin.get(section, []):
+                    if item not in base_list:
+                        base_list.append(item)
+                merged_mixin[section] = base_list
+    if merged_mixin is not None:
+        root_mixin_path = f"src/main/resources/{mod_id}.mixins.json"
+        output_files[root_mixin_path] = (json.dumps(merged_mixin, indent=2) + "\n").encode("utf-8")
+        _record_created(root_mixin_path, created_paths)
+
+    # 3. Move & clean up loader descriptor
+    if loader == "fabric":
+        src_desc = "fabric/src/main/resources/fabric.mod.json"
+        if src_desc in output_files:
+            data = json.loads(output_files.pop(src_desc).decode("utf-8"))
+            if isinstance(data.get("mixins"), list):
+                data["mixins"] = [m for m in data["mixins"] if m == f"${{mod_id}}.mixins.json" or m == f"{mod_id}.mixins.json"]
+                if not data["mixins"]:
+                    data["mixins"] = ["${mod_id}.mixins.json"]
+            dst_desc = "src/main/resources/fabric.mod.json"
+            output_files[dst_desc] = (json.dumps(data, indent=4) + "\n").encode("utf-8")
+            _record_created(dst_desc, created_paths)
+    elif loader == "neoforge":
+        src_desc = "neoforge/src/main/resources/META-INF/neoforge.mods.toml"
+        if src_desc in output_files:
+            toml_text = output_files.pop(src_desc).decode("utf-8")
+            toml_text = re.sub(
+                r"\r?\n?\[\[mixins\]\]\r?\nconfig\s*=\s*\"[^\"]*\.neoforge\.mixins\.json\"\r?\n?",
+                "\n",
+                toml_text,
+            )
+            dst_desc = "src/main/resources/META-INF/neoforge.mods.toml"
+            output_files[dst_desc] = toml_text.encode("utf-8")
+            _record_created(dst_desc, created_paths)
+    elif loader == "forge":
+        src_desc = "forge/src/main/resources/META-INF/mods.toml"
+        if src_desc in output_files:
+            dst_desc = "src/main/resources/META-INF/mods.toml"
+            output_files[dst_desc] = output_files.pop(src_desc)
+            _record_created(dst_desc, created_paths)
+
+    # 4. Generate standalone entrypoint class
+    entry_path = f"src/main/java/{pkg_path}/{main_cls}.java"
+    output_files[entry_path] = _generate_single_loader_java_entrypoint(loader, config).encode("utf-8")
+    _record_created(entry_path, created_paths)
+
+    # 5. Extract plugin versions from root build.gradle & settings.gradle before rewriting
+    root_bg_txt = output_files.get("build.gradle", b"").decode("utf-8", errors="replace")
+    settings_txt = output_files.get("settings.gradle", b"").decode("utf-8", errors="replace")
+    foojay_ver = _extract_groovy_plugin_version(
+        settings_txt, "org.gradle.toolchains.foojay-resolver-convention", "1.0.0"
+    )
+    loom_ver = _extract_groovy_plugin_version(root_bg_txt, "net.fabricmc.fabric-loom", "1.18.1")
+    moddev_ver = _extract_groovy_plugin_version(root_bg_txt, "net.neoforged.moddev", "2.0.147")
+    fg_ver = _extract_groovy_plugin_version(root_bg_txt, "net.minecraftforge.gradle", "7.0.41")
+    shadow_ver = _extract_groovy_plugin_version(root_bg_txt, "com.gradleup.shadow", "9.6.1")
+    mod_plugin_ver = _extract_groovy_plugin_version(root_bg_txt, "io.github.xorberto.mod", "1.0.0")
+
+    # 6. Remove all remaining files under common/ and <loader>/
+    for path in sorted(list(output_files.keys())):
+        if path.startswith("common/") or path.startswith(f"{loader}/"):
+            output_files.pop(path)
+            _record_removed(path, removed_paths)
+    renamed_paths[:] = [
+        pair for pair in renamed_paths
+        if not (pair[1].startswith("common/") or pair[1].startswith(f"{loader}/"))
+    ]
+
+    # 7. Rewrite root settings.gradle
+    extra_repo = ""
+    if loader == "fabric":
+        extra_repo = (
+            "        exclusiveContent {\n"
+            "            forRepository {\n"
+            "                maven {\n"
+            "                    name = 'Fabric'\n"
+            "                    url = uri('https://maven.fabricmc.net')\n"
+            "                }\n"
+            "            }\n"
+            "            filter {\n"
+            "                includeGroupAndSubgroups('net.fabricmc')\n"
+            "            }\n"
+            "        }\n"
+        )
+    elif loader == "forge":
+        extra_repo = (
+            "        maven {\n"
+            "            name = 'Forge'\n"
+            "            url = uri('https://maven.minecraftforge.net')\n"
+            "        }\n"
+        )
+    output_files["settings.gradle"] = (
+        "pluginManagement {\n"
+        "    repositories {\n"
+        "        gradlePluginPortal()\n"
+        "        mavenCentral()\n"
+        "        maven {\n"
+        "            name = 'GitHubPackages'\n"
+        "            url = uri('https://maven.pkg.github.com/xorberto/mod-gradle-scripts')\n"
+        "            credentials {\n"
+        "                username = providers.gradleProperty('gpr.user')\n"
+        "                        .orElse(providers.environmentVariable('GITHUB_ACTOR'))\n"
+        "                        .orNull\n"
+        "                password = providers.gradleProperty('gpr.key')\n"
+        "                        .orElse(providers.environmentVariable('GITHUB_TOKEN'))\n"
+        "                        .orNull\n"
+        "            }\n"
+        "            content {\n"
+        "                includeGroupAndSubgroups('io.github.xorberto')\n"
+        "            }\n"
+        "        }\n"
+        f"{extra_repo}"
+        "    }\n"
+        "}\n\n"
+        "plugins {\n"
+        f"    id 'org.gradle.toolchains.foojay-resolver-convention' version '{foojay_ver}'\n"
+        "}\n\n"
+        f"rootProject.name = '{mod_id}'\n"
+    ).encode("utf-8")
+    _record_modified("settings.gradle", modified_paths)
+
+    # 8. Rewrite root gradle.properties
+    if "gradle.properties" in output_files:
+        gp_text = output_files["gradle.properties"].decode("utf-8")
+        eol = _detect_line_ending(gp_text)
+        remove_keys = {"neo_form_version", "included_projects"}
+        if not config.use_config_builder:
+            remove_keys.update({"use_shadow", "enable_configbuilder", "configbuilder_version"})
+        if loader != "fabric":
+            gp_text = _remove_gradle_properties_sections(
+                gp_text,
+                ("# Fabric",),
+                {"import_fabric_api", "fabric_api_version", "fabric_loader_version"},
+            )
+        if loader != "neoforge":
+            gp_text = _remove_gradle_properties_sections(
+                gp_text,
+                ("# NeoForge",),
+                {"neoforge_version", "neoforge_loader_version_range"},
+            )
+        if loader != "forge":
+            gp_text = _remove_gradle_properties_sections(
+                gp_text,
+                ("# Forge",),
+                {"forge_version", "forge_loader_version_range"},
+            )
+        gp_text = _remove_gradle_properties_keys(gp_text, remove_keys)
+        # Remove neoform comment lines if present
+        gp_lines = [
+            line for line in gp_text.splitlines()
+            if "neoform" not in line.lower() and "'common' project" not in line.lower()
+        ]
+        # Replace "# Multi-loader & Libraries" heading if present
+        gp_lines = [
+            "# Libraries" if line.strip() == "# Multi-loader & Libraries" else line
+            for line in gp_lines
+        ]
+        # Insert mod_loader=<loader> (and use_mixins=true for forge) right after java_version=
+        final_lines: list[str] = []
+        inserted_loader = False
+        for line in gp_lines:
+            final_lines.append(line)
+            if not inserted_loader and line.strip().startswith("java_version="):
+                final_lines.append(f"mod_loader={loader}")
+                if loader == "forge":
+                    final_lines.append("use_mixins=true")
+                inserted_loader = True
+        if not inserted_loader:
+            final_lines.append(f"mod_loader={loader}")
+            if loader == "forge":
+                final_lines.append("use_mixins=true")
+        gp_out = eol.join(final_lines).rstrip("\r\n") + eol
+        output_files["gradle.properties"] = gp_out.encode("utf-8")
+        _record_modified("gradle.properties", modified_paths)
+
+    # 9. Rewrite root build.gradle
+    shadow_decl = f"    id 'com.gradleup.shadow' version '{shadow_ver}'\n" if config.use_config_builder else ""
+    if loader == "fabric":
+        loader_plugin = f"    id 'net.fabricmc.fabric-loom' version '{loom_ver}'\n"
+        loader_expand = (
+            "            'fabric_version'                : fabric_api_version,\n"
+            "            'fabric_api_version'            : fabric_api_version,\n"
+            "            'fabric_loader_version'         : fabric_loader_version,\n"
+        )
+        extra_block = ""
+        files_matching_block = (
+            "        filesMatching(['pack.mcmeta', 'fabric.mod.json', '*.mixins.json']) {\n"
+            "            expand jsonExpandProps\n"
+            "        }\n\n"
+            "        inputs.properties(expandProps)\n\n"
+            "        doLast {\n"
+            '            def fabricModJson = file("${destinationDir}/fabric.mod.json")\n'
+            "            if (fabricModJson.exists()) {\n"
+            "                def json = new groovy.json.JsonSlurper().parse(fabricModJson)\n"
+            "                if (json.contact instanceof Map) {\n"
+            "                    json.contact.values().removeIf { it instanceof String && it.trim().isEmpty() }\n"
+            "                    if (json.contact.isEmpty()) {\n"
+            "                        json.remove('contact')\n"
+            "                    }\n"
+            "                }\n"
+            "                fabricModJson.setText(groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(json)) + '\\n', 'UTF-8')\n"
+            "            }\n"
+            "        }\n"
+        )
+    elif loader == "neoforge":
+        loader_plugin = f"    id 'net.neoforged.moddev' version '{moddev_ver}'\n"
+        loader_expand = (
+            "            'neoforge_version'              : neoforge_version,\n"
+            "            'neoforge_loader_version_range' : neoforge_loader_version_range,\n"
+        )
+        extra_block = (
+            "\nString modId = mod_id\n\n"
+            "neoForge {\n"
+            "    runs {\n"
+            "        data {\n"
+            "            clientData()\n"
+            "            gameDirectory = file('run/data')\n"
+            "            programArguments.addAll([\n"
+            "                '--mod', modId,\n"
+            "                '--all',\n"
+            "                '--output', file('src/generated/resources/').absolutePath,\n"
+            "                '--existing', file('src/main/resources/').absolutePath\n"
+            "            ])\n"
+            "        }\n"
+            "    }\n"
+            "}\n\n"
+            "sourceSets.main.resources { srcDir 'src/generated/resources' }\n"
+        )
+        files_matching_block = (
+            "        filesMatching(['META-INF/neoforge.mods.toml']) {\n"
+            "            expand expandProps\n"
+            "            filter { String line ->\n"
+            '                line ==~ /^\\s*[A-Za-z0-9_]+\\s*=\\s*"\\s*"(\\s*#.*)?$/ ? null : line\n'
+            "            }\n"
+            "        }\n\n"
+            "        filesMatching(['pack.mcmeta', '*.mixins.json']) {\n"
+            "            expand jsonExpandProps\n"
+            "        }\n\n"
+            "        inputs.properties(expandProps)\n"
+        )
+    else:  # forge
+        loader_plugin = f"    id 'net.minecraftforge.gradle' version '{fg_ver}'\n"
+        loader_expand = (
+            "            'forge_version'                 : forge_version,\n"
+            "            'forge_loader_version_range'    : forge_loader_version_range,\n"
+        )
+        extra_block = ""
+        files_matching_block = (
+            "        filesMatching(['META-INF/mods.toml']) {\n"
+            "            expand expandProps\n"
+            "            filter { String line ->\n"
+            '                line ==~ /^\\s*[A-Za-z0-9_]+\\s*=\\s*"\\s*"(\\s*#.*)?$/ ? null : line\n'
+            "            }\n"
+            "        }\n\n"
+            "        filesMatching(['pack.mcmeta', '*.mixins.json']) {\n"
+            "            expand jsonExpandProps\n"
+            "        }\n\n"
+            "        inputs.properties(expandProps)\n"
+        )
+
+    output_files["build.gradle"] = (
+        "plugins {\n"
+        f"{loader_plugin}"
+        f"{shadow_decl}"
+        f"    id 'io.github.xorberto.mod' version '{mod_plugin_ver}'\n"
+        "}\n"
+        f"{extra_block}\n"
+        "afterEvaluate {\n"
+        "    tasks.withType(ProcessResources).configureEach {\n"
+        "        var expandProps = [\n"
+        "            'version'                       : project.version,\n"
+        "            'group'                         : project.group,\n"
+        "            'minecraft_version'             : minecraft_version,\n"
+        "            'minecraft_version_range'       : minecraft_version_range,\n"
+        f"{loader_expand}"
+        "            'mod_name'                      : mod_name,\n"
+        "            'mod_author'                    : mod_author,\n"
+        "            'mod_id'                        : mod_id,\n"
+        "            'license'                       : license,\n"
+        "            'description'                   : project.description,\n"
+        "            'credits'                       : credits,\n"
+        "            'display_url'                   : display_url,\n"
+        "            'sources_url'                   : sources_url,\n"
+        "            'issue_tracker_url'             : issue_tracker_url,\n"
+        "            'update_json_url'               : update_json_url,\n"
+        "            'java_version'                  : java_version\n"
+        "        ]\n\n"
+        "        var jsonExpandProps = expandProps.collectEntries {\n"
+        "            key, value -> [(key): value instanceof String ? value.replace('\\n', '\\\\\\\\n') : value]\n"
+        "        }\n\n"
+        f"{files_matching_block}"
+        "    }\n"
+        "}\n"
+    ).encode("utf-8")
+    _record_modified("build.gradle", modified_paths)
+
+    # 10. Update .github/workflows/release.yml
+    rel_path = ".github/workflows/release.yml"
+    if rel_path in output_files:
+        rel_text = output_files[rel_path].decode("utf-8")
+        loader_title = {"fabric": "Fabric", "neoforge": "NeoForge", "forge": "Forge"}[loader]
+        rel_text = re.sub(
+            r"      - name: Collect [^\n]+\n        shell: bash\n        run: \|[\s\S]*?          ls -lh release-artifacts/\n",
+            (
+                f"      - name: Collect {loader_title} release jars\n"
+                "        shell: bash\n"
+                "        run: |\n"
+                "          mkdir -p release-artifacts\n"
+                "          shopt -s nullglob\n"
+                "          for jar in build/libs/*.jar; do\n"
+                '            case "$jar" in\n'
+                "              *-dev.jar|*-shadow-dev.jar|*-sources.jar|*-javadoc.jar)\n"
+                "                continue\n"
+                "                ;;\n"
+                "            esac\n"
+                '            cp "$jar" release-artifacts/\n'
+                "          done\n\n"
+                "          jars=(release-artifacts/*.jar)\n"
+                "          if [[ ${#jars[@]} -eq 0 ]]; then\n"
+                '            echo "::error::No release jars found in build/libs"\n'
+                "            exit 1\n"
+                "          fi\n"
+                "          ls -lh release-artifacts/\n"
+            ),
+            rel_text,
+        )
+        output_files[rel_path] = rel_text.encode("utf-8")
+        _record_modified(rel_path, modified_paths)
+
+
+def _apply_loader_selection(
+    output_files: dict[str, bytes],
+    config: TemplateConfig,
+    renamed_paths: list[tuple[str, str]],
+    removed_paths: list[str],
+    created_paths: list[str],
+    modified_paths: list[str],
+) -> None:
+    selected = parse_loaders(config.loaders)
+    if len(selected) == 1:
+        _flatten_single_loader(
+            output_files,
+            selected[0],
+            config,
+            renamed_paths,
+            removed_paths,
+            created_paths,
+            modified_paths,
+        )
+    else:
+        _prune_multiloader_files(output_files, selected, modified_paths)
+
+
+def _generate_single_loader_kotlin_entrypoint(
+    loader: str,
+    config: TemplateConfig,
+) -> str:
+    pkg = config.maven_group
+    main_cls = config.main_class
+    cb_imports = (
+        f"import {pkg}.config.ModConfig\n"
+        "import io.github.xorberto.configbuilder.ConfigBuilder\n"
+        if config.use_config_builder
+        else ""
+    )
+    cb_prop = "    lateinit var CONFIG: ModConfig\n\n" if config.use_config_builder else ""
+
+    if loader == "fabric":
+        cb_init = (
+            "        CONFIG = ConfigBuilder.builder(::ModConfig)\n"
+            '            .path(FabricLoader.getInstance().configDir.resolve("${Constants.MOD_ID}.properties"))\n'
+            "            .build()\n"
+            '        Constants.LOG.info("Loaded config (enabled={})", CONFIG.enabled.get())\n\n'
+            if config.use_config_builder
+            else ""
+        )
+        return (
+            f"package {pkg}\n\n"
+            f"{cb_imports}"
+            "import net.fabricmc.api.ModInitializer\n"
+            "import net.fabricmc.loader.api.FabricLoader\n"
+            "import net.minecraft.core.registries.BuiltInRegistries\n"
+            "import net.minecraft.world.item.Items\n\n"
+            f"object {main_cls} : ModInitializer {{\n"
+            f"{cb_prop}"
+            "    override fun onInitialize() {\n"
+            f"{cb_init}"
+            '        val env = if (FabricLoader.getInstance().isDevelopmentEnvironment) "development" else "production"\n'
+            '        Constants.LOG.info("Hello from {} on Fabric ({})!", Constants.MOD_NAME, env)\n'
+            '        Constants.LOG.info("The ID for diamonds is {}", BuiltInRegistries.ITEM.getKey(Items.DIAMOND))\n\n'
+            "        if (FabricLoader.getInstance().isModLoaded(Constants.MOD_ID)) {\n"
+            '            Constants.LOG.info("Hello to {}", Constants.MOD_ID)\n'
+            "        }\n"
+            "    }\n"
+            "}\n"
+        )
+
+    if loader == "neoforge":
+        cb_init = (
+            "        CONFIG = ConfigBuilder.builder(::ModConfig)\n"
+            '            .path(FMLPaths.CONFIGDIR.get().resolve("${Constants.MOD_ID}.properties"))\n'
+            "            .build()\n"
+            '        Constants.LOG.info("Loaded config (enabled={})", CONFIG.enabled.get())\n\n'
+            if config.use_config_builder
+            else ""
+        )
+        return (
+            f"package {pkg}\n\n"
+            f"{cb_imports}"
+            "import net.minecraft.core.registries.BuiltInRegistries\n"
+            "import net.minecraft.world.item.Items\n"
+            "import net.neoforged.fml.ModList\n"
+            "import net.neoforged.fml.common.Mod\n"
+            "import net.neoforged.fml.loading.FMLLoader\n"
+            "import net.neoforged.fml.loading.FMLPaths\n\n"
+            "@Mod(Constants.MOD_ID)\n"
+            f"object {main_cls} {{\n"
+            f"{cb_prop}"
+            "    init {\n"
+            f"{cb_init}"
+            '        val env = if (!FMLLoader.getCurrent().isProduction) "development" else "production"\n'
+            '        Constants.LOG.info("Hello from {} on NeoForge ({})!", Constants.MOD_NAME, env)\n'
+            '        Constants.LOG.info("The ID for diamonds is {}", BuiltInRegistries.ITEM.getKey(Items.DIAMOND))\n\n'
+            "        if (ModList.get().isLoaded(Constants.MOD_ID)) {\n"
+            '            Constants.LOG.info("Hello to {}", Constants.MOD_ID)\n'
+            "        }\n"
+            "    }\n"
+            "}\n"
+        )
+
+    # forge
+    cb_init = (
+        "        CONFIG = ConfigBuilder.builder(::ModConfig)\n"
+        '            .path(FMLPaths.CONFIGDIR.get().resolve("${Constants.MOD_ID}.properties"))\n'
+        "            .build()\n"
+        '        Constants.LOG.info("Loaded config (enabled={})", CONFIG.enabled.get())\n\n'
+        if config.use_config_builder
+        else ""
+    )
+    return (
+        f"package {pkg}\n\n"
+        f"{cb_imports}"
+        "import net.minecraft.core.registries.BuiltInRegistries\n"
+        "import net.minecraft.world.item.Items\n"
+        "import net.minecraftforge.fml.ModList\n"
+        "import net.minecraftforge.fml.common.Mod\n"
+        "import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext\n"
+        "import net.minecraftforge.fml.loading.FMLLoader\n"
+        "import net.minecraftforge.fml.loading.FMLPaths\n\n"
+        "@Mod(Constants.MOD_ID)\n"
+        f"class {main_cls}(context: FMLJavaModLoadingContext) {{\n"
+        "    init {\n"
+        f"{cb_init}"
+        '        val env = if (!FMLLoader.isProduction()) "development" else "production"\n'
+        '        Constants.LOG.info("Hello from {} on Forge ({})!", Constants.MOD_NAME, env)\n'
+        '        Constants.LOG.info("The ID for diamonds is {}", BuiltInRegistries.ITEM.getKey(Items.DIAMOND))\n\n'
+        "        if (ModList.isLoaded(Constants.MOD_ID)) {\n"
+        '            Constants.LOG.info("Hello to {}", Constants.MOD_ID)\n'
+        "        }\n"
+        "    }\n"
+        f"{cb_prop}"
+        "}\n"
+    )
 
 
 def _apply_kotlin_language(
@@ -1215,73 +2175,113 @@ def _apply_kotlin_language(
 ) -> None:
     """Convert starter Java classes, Gradle configs, and metadata to Kotlin."""
     kvers = _resolve_kotlin_versions(mc_version)
+    selected_loaders = parse_loaders(config.loaders)
+    is_single = len(selected_loaders) == 1
     pkg = config.maven_group
     pkg_path = pkg.replace(".", "/")
     main_cls = config.main_class
+
+    has_fabric = "fabric" in selected_loaders
+    has_neoforge = "neoforge" in selected_loaders
+    has_forge = "forge" in selected_loaders
 
     # 1. gradle.properties
     if "gradle.properties" in output_files:
         gp_text = output_files["gradle.properties"].decode("utf-8")
         eol = _detect_line_ending(gp_text)
         if "enable_kotlin=" not in gp_text:
-            kotlin_block = (
-                f"{eol}# Kotlin{eol}"
-                f"enable_kotlin=true{eol}"
-                f"kotlin_version={kvers['kotlin_version']}{eol}"
-                f"fabric_language_kotlin_version={kvers['fabric_language_kotlin_version']}{eol}"
-                f"kotlin_for_forge_version={kvers['kotlin_for_forge_version']}{eol}"
-                f"kotlin_for_forge_loader_range={kvers['kotlin_for_forge_loader_range']}{eol}"
-            )
+            kotlin_lines = [
+                f"{eol}# Kotlin",
+                "enable_kotlin=true",
+                f"kotlin_version={kvers['kotlin_version']}",
+            ]
+            if has_fabric:
+                kotlin_lines.append(
+                    f"fabric_language_kotlin_version={kvers['fabric_language_kotlin_version']}"
+                )
+            if has_neoforge:
+                kotlin_lines.append(
+                    f"kotlin_for_neoforge_version={kvers['kotlin_for_neoforge_version']}"
+                )
+            if has_forge:
+                kotlin_lines.append(
+                    f"kotlin_for_forge_version={kvers['kotlin_for_forge_version']}"
+                )
+            if has_neoforge or has_forge:
+                kotlin_lines.append(
+                    f"kotlin_for_forge_loader_range={kvers['kotlin_for_forge_loader_range']}"
+                )
+            kotlin_block = eol.join(kotlin_lines) + eol
             gp_text = gp_text.rstrip("\r\n") + eol + kotlin_block
             output_files["gradle.properties"] = gp_text.encode("utf-8")
-            if "gradle.properties" not in modified_paths:
-                modified_paths.append("gradle.properties")
+            _record_modified("gradle.properties", modified_paths)
 
     # 2. Root build.gradle
     if "build.gradle" in output_files:
         bg_text = output_files["build.gradle"].decode("utf-8")
         eol = _detect_line_ending(bg_text)
         if "org.jetbrains.kotlin.jvm" not in bg_text:
-            bg_text = re.sub(
-                r"(plugins\s*\{)",
-                rf"\1{eol}    id 'org.jetbrains.kotlin.jvm' version '{kvers['kotlin_version']}' apply false",
-                bg_text,
-                count=1,
+            if is_single:
+                bg_text = re.sub(
+                    r"([ \t]*id\s+['\"]io\.github\.xorberto\.mod['\"][^\n]*)",
+                    f"    id 'org.jetbrains.kotlin.jvm' version '{kvers['kotlin_version']}'{eol}\\1",
+                    bg_text,
+                    count=1,
+                )
+            else:
+                bg_text = re.sub(
+                    r"(plugins\s*\{)",
+                    rf"\1{eol}    id 'org.jetbrains.kotlin.jvm' version '{kvers['kotlin_version']}' apply false",
+                    bg_text,
+                    count=1,
+                )
+        indent = "            " if is_single else "                "
+        expand_additions: list[str] = []
+        if has_fabric and "fabric_language_kotlin_version" not in bg_text:
+            expand_additions.append(
+                f"{indent}'fabric_language_kotlin_version' : fabric_language_kotlin_version"
             )
-        if "fabric_language_kotlin_version" not in bg_text:
+        if has_neoforge and "kotlin_for_neoforge_version" not in bg_text:
+            expand_additions.append(
+                f"{indent}'kotlin_for_neoforge_version'    : kotlin_for_neoforge_version"
+            )
+        if has_forge and "kotlin_for_forge_version" not in bg_text:
+            expand_additions.append(
+                f"{indent}'kotlin_for_forge_version'       : kotlin_for_forge_version"
+            )
+        if (has_neoforge or has_forge) and "kotlin_for_forge_loader_range" not in bg_text:
+            expand_additions.append(
+                f"{indent}'kotlin_for_forge_loader_range'  : kotlin_for_forge_loader_range"
+            )
+        if expand_additions:
+            joined = f",{eol}".join(expand_additions)
             bg_text = re.sub(
                 r"(\s*'java_version'\s*:\s*java_version)",
-                (
-                    rf"\1,{eol}"
-                    f"                'fabric_language_kotlin_version' : fabric_language_kotlin_version,{eol}"
-                    f"                'kotlin_for_forge_version'       : kotlin_for_forge_version,{eol}"
-                    f"                'kotlin_for_forge_loader_range'  : kotlin_for_forge_loader_range"
-                ),
+                rf"\1,{eol}{joined}",
                 bg_text,
                 count=1,
             )
         output_files["build.gradle"] = bg_text.encode("utf-8")
-        if "build.gradle" not in modified_paths:
-            modified_paths.append("build.gradle")
+        _record_modified("build.gradle", modified_paths)
 
-    # 3. Subproject build.gradle files (apply org.jetbrains.kotlin.jvm before io.github.xorberto.mod)
-    for sub_bg in ("common/build.gradle", "fabric/build.gradle", "neoforge/build.gradle"):
-        if sub_bg in output_files:
-            sub_text = output_files[sub_bg].decode("utf-8")
-            eol = _detect_line_ending(sub_text)
-            if "org.jetbrains.kotlin.jvm" not in sub_text:
-                sub_text = re.sub(
-                    r"([ \t]*id\s+['\"]io\.github\.xorberto\.mod['\"])",
-                    f"    id 'org.jetbrains.kotlin.jvm'{eol}\\1",
-                    sub_text,
-                    count=1,
-                )
-                output_files[sub_bg] = sub_text.encode("utf-8")
-                if sub_bg not in modified_paths:
-                    modified_paths.append(sub_bg)
+    # 3. Subproject build.gradle files (multi-loader only)
+    if not is_single:
+        for sub_bg in ("common/build.gradle", "fabric/build.gradle", "neoforge/build.gradle", "forge/build.gradle"):
+            if sub_bg in output_files:
+                sub_text = output_files[sub_bg].decode("utf-8")
+                eol = _detect_line_ending(sub_text)
+                if "org.jetbrains.kotlin.jvm" not in sub_text:
+                    sub_text = re.sub(
+                        r"([ \t]*id\s+['\"]io\.github\.xorberto\.mod['\"])",
+                        f"    id 'org.jetbrains.kotlin.jvm'{eol}\\1",
+                        sub_text,
+                        count=1,
+                    )
+                    output_files[sub_bg] = sub_text.encode("utf-8")
+                    _record_modified(sub_bg, modified_paths)
 
     # 4. fabric.mod.json
-    fmod_path = "fabric/src/main/resources/fabric.mod.json"
+    fmod_path = "src/main/resources/fabric.mod.json" if is_single else "fabric/src/main/resources/fabric.mod.json"
     if fmod_path in output_files:
         data = json.loads(output_files[fmod_path].decode("utf-8"))
         entrypoints = data.get("entrypoints")
@@ -1295,11 +2295,14 @@ def _apply_kotlin_language(
         if isinstance(depends, dict):
             depends["fabric-language-kotlin"] = ">=${fabric_language_kotlin_version}"
         output_files[fmod_path] = (json.dumps(data, indent=4) + "\n").encode("utf-8")
-        if fmod_path not in modified_paths:
-            modified_paths.append(fmod_path)
+        _record_modified(fmod_path, modified_paths)
 
     # 5. neoforge.mods.toml
-    nf_toml_path = "neoforge/src/main/resources/META-INF/neoforge.mods.toml"
+    nf_toml_path = (
+        "src/main/resources/META-INF/neoforge.mods.toml"
+        if is_single and selected_loaders[0] == "neoforge"
+        else "neoforge/src/main/resources/META-INF/neoforge.mods.toml"
+    )
     if nf_toml_path in output_files:
         toml_text = output_files[nf_toml_path].decode("utf-8")
         eol = _detect_line_ending(toml_text)
@@ -1314,7 +2317,7 @@ def _apply_kotlin_language(
                 f"[[dependencies.${{mod_id}}]]{eol}"
                 f'modId = "kotlinforforge"{eol}'
                 f'type="required"{eol}'
-                f'versionRange = "[${{kotlin_for_forge_version}},)"{eol}'
+                f'versionRange = "[${{kotlin_for_neoforge_version}},)"{eol}'
                 f'ordering = "NONE"{eol}'
                 f'side = "BOTH"{eol}{eol}'
             )
@@ -1325,15 +2328,48 @@ def _apply_kotlin_language(
                 count=1,
             )
         output_files[nf_toml_path] = toml_text.encode("utf-8")
-        if nf_toml_path not in modified_paths:
-            modified_paths.append(nf_toml_path)
+        _record_modified(nf_toml_path, modified_paths)
 
-    # 6. Replace starter Java classes with Kotlin (keep Mixins in Java)
+    # 6. forge mods.toml
+    fg_toml_path = (
+        "src/main/resources/META-INF/mods.toml"
+        if is_single and selected_loaders[0] == "forge"
+        else "forge/src/main/resources/META-INF/mods.toml"
+    )
+    if fg_toml_path in output_files:
+        toml_text = output_files[fg_toml_path].decode("utf-8")
+        eol = _detect_line_ending(toml_text)
+        toml_text = re.sub(r'modLoader\s*=\s*"javafml"', 'modLoader = "kotlinforforge"', toml_text)
+        toml_text = re.sub(
+            r'loaderVersion\s*=\s*"\$\{forge_loader_version_range\}"',
+            'loaderVersion = "${kotlin_for_forge_loader_range}"',
+            toml_text,
+        )
+        if 'modId = "kotlinforforge"' not in toml_text:
+            kff_dep = (
+                f"[[dependencies.${{mod_id}}]]{eol}"
+                f'modId = "kotlinforforge"{eol}'
+                f'mandatory = true{eol}'
+                f'versionRange = "[${{kotlin_for_forge_version}},)"{eol}'
+                f'ordering = "NONE"{eol}'
+                f'side = "BOTH"{eol}{eol}'
+            )
+            toml_text = re.sub(
+                r"(\[\[dependencies\.\$\{mod_id\}\]\])",
+                kff_dep + r"\1",
+                toml_text,
+                count=1,
+            )
+        output_files[fg_toml_path] = toml_text.encode("utf-8")
+        _record_modified(fg_toml_path, modified_paths)
+
+    # 7. Replace starter Java classes with Kotlin (keep Mixins in Java)
     escaped_name = _escape_java_string(config.mod_name)
+    prefix = "" if is_single else "common/"
     kotlin_sources: dict[tuple[str, str], str] = {
         (
-            f"common/src/main/java/{pkg_path}/Constants.java",
-            f"common/src/main/kotlin/{pkg_path}/Constants.kt",
+            f"{prefix}src/main/java/{pkg_path}/Constants.java",
+            f"{prefix}src/main/kotlin/{pkg_path}/Constants.kt",
         ): (
             f"package {pkg}\n\n"
             f"import org.slf4j.Logger\n"
@@ -1345,10 +2381,15 @@ def _apply_kotlin_language(
             f"    val LOG: Logger = LoggerFactory.getLogger(MOD_NAME)\n"
             f"}}\n"
         ),
-        (
-            f"common/src/main/java/{pkg_path}/config/ModConfig.java",
-            f"common/src/main/kotlin/{pkg_path}/config/ModConfig.kt",
-        ): (
+    }
+
+    if config.use_config_builder:
+        kotlin_sources[
+            (
+                f"{prefix}src/main/java/{pkg_path}/config/ModConfig.java",
+                f"{prefix}src/main/kotlin/{pkg_path}/config/ModConfig.kt",
+            )
+        ] = (
             f"package {pkg}.config\n\n"
             f"import io.github.xorberto.configbuilder.ConfigBuilder\n"
             f"import io.github.xorberto.configbuilder.entry.ConfigEntry\n\n"
@@ -1361,142 +2402,196 @@ def _apply_kotlin_language(
             f'        this.exampleValue = builder.integerEntry("example_value", 10, 0, 100).comment("An example integer value between 0 and 100")\n'
             f"    }}\n"
             f"}}\n"
-        ),
-        (
-            f"common/src/main/java/{pkg_path}/platform/services/IPlatformHelper.java",
-            f"common/src/main/kotlin/{pkg_path}/platform/services/IPlatformHelper.kt",
-        ): (
-            f"package {pkg}.platform.services\n\n"
-            f"import java.nio.file.Path\n\n"
-            f"interface IPlatformHelper {{\n"
-            f"    fun getConfigDirectory(): Path\n"
-            f"    fun getPlatformName(): String\n"
-            f"    fun isModLoaded(modId: String): Boolean\n"
-            f"    fun isDevelopmentEnvironment(): Boolean\n\n"
-            f"    fun getEnvironmentName(): String {{\n"
-            f'        return if (isDevelopmentEnvironment()) "development" else "production"\n'
-            f"    }}\n"
-            f"}}\n"
-        ),
-        (
-            f"common/src/main/java/{pkg_path}/platform/Services.java",
-            f"common/src/main/kotlin/{pkg_path}/platform/Services.kt",
-        ): (
-            f"package {pkg}.platform\n\n"
-            f"import {pkg}.Constants\n"
-            f"import {pkg}.platform.services.IPlatformHelper\n"
-            f"import java.util.ServiceLoader\n\n"
-            f"object Services {{\n"
-            f"    @JvmField\n"
-            f"    val PLATFORM: IPlatformHelper = load(IPlatformHelper::class.java)\n\n"
-            f"    fun <T> load(clazz: Class<T>): T {{\n"
-            f"        val loadedService = ServiceLoader.load(clazz, Services::class.java.classLoader)\n"
-            f"            .findFirst()\n"
-            f'            .orElseThrow {{ NullPointerException("Failed to load service for ${{clazz.name}}") }}\n'
-            f'        Constants.LOG.debug("Loaded {{}} for service {{}}", loadedService, clazz)\n'
-            f"        return loadedService\n"
-            f"    }}\n"
-            f"}}\n"
-        ),
-        (
-            f"common/src/main/java/{pkg_path}/CommonClass.java",
-            f"common/src/main/kotlin/{pkg_path}/CommonClass.kt",
-        ): (
-            f"package {pkg}\n\n"
+        )
+
+    if is_single:
+        loader = selected_loaders[0]
+        kotlin_sources[
+            (
+                f"src/main/java/{pkg_path}/{main_cls}.java",
+                f"src/main/kotlin/{pkg_path}/{main_cls}.kt",
+            )
+        ] = _generate_single_loader_kotlin_entrypoint(loader, config)
+    else:
+        cb_common_imports = (
             f"import {pkg}.config.ModConfig\n"
-            f"import {pkg}.platform.Services\n"
             f"import io.github.xorberto.configbuilder.ConfigBuilder\n"
-            f"import net.minecraft.core.registries.BuiltInRegistries\n"
-            f"import net.minecraft.world.item.Items\n\n"
-            f"object CommonClass {{\n"
-            f"    lateinit var CONFIG: ModConfig\n\n"
-            f"    fun init() {{\n"
-            f"        CONFIG = ConfigBuilder.builder(::ModConfig)\n"
-            f'            .path(Services.PLATFORM.getConfigDirectory().resolve("${{Constants.MOD_ID}}.properties"))\n'
-            f"            .build()\n"
-            f'        Constants.LOG.info("Loaded config (enabled={{}})", CONFIG.enabled.get())\n\n'
-            f"        Constants.LOG.info(\n"
-            f'            "Hello from Common init on {{}}! we are currently in a {{}} environment!",\n'
-            f"            Services.PLATFORM.getPlatformName(),\n"
-            f"            Services.PLATFORM.getEnvironmentName()\n"
-            f"        )\n"
-            f'        Constants.LOG.info("The ID for diamonds is {{}}", BuiltInRegistries.ITEM.getKey(Items.DIAMOND))\n\n'
-            f'        if (Services.PLATFORM.isModLoaded("{config.mod_id}")) {{\n'
-            f'            Constants.LOG.info("Hello to {config.mod_id}")\n'
-            f"        }}\n"
-            f"    }}\n"
-            f"}}\n"
-        ),
-        (
-            f"fabric/src/main/java/{pkg_path}/{main_cls}.java",
-            f"fabric/src/main/kotlin/{pkg_path}/{main_cls}.kt",
-        ): (
-            f"package {pkg}\n\n"
-            f"import net.fabricmc.api.ModInitializer\n\n"
-            f"object {main_cls} : ModInitializer {{\n"
-            f"    override fun onInitialize() {{\n"
-            f'        Constants.LOG.info("Hello Fabric world!")\n'
-            f"        CommonClass.init()\n"
-            f"    }}\n"
-            f"}}\n"
-        ),
-        (
-            f"fabric/src/main/java/{pkg_path}/platform/FabricPlatformHelper.java",
-            f"fabric/src/main/kotlin/{pkg_path}/platform/FabricPlatformHelper.kt",
-        ): (
-            f"package {pkg}.platform\n\n"
-            f"import {pkg}.platform.services.IPlatformHelper\n"
-            f"import net.fabricmc.loader.api.FabricLoader\n"
-            f"import java.nio.file.Path\n\n"
-            f"class FabricPlatformHelper : IPlatformHelper {{\n"
-            f"    override fun getConfigDirectory(): Path = FabricLoader.getInstance().configDir\n"
-            f'    override fun getPlatformName(): String = "Fabric"\n'
-            f"    override fun isModLoaded(modId: String): Boolean = FabricLoader.getInstance().isModLoaded(modId)\n"
-            f"    override fun isDevelopmentEnvironment(): Boolean = FabricLoader.getInstance().isDevelopmentEnvironment\n"
-            f"}}\n"
-        ),
-        (
-            f"neoforge/src/main/java/{pkg_path}/{main_cls}.java",
-            f"neoforge/src/main/kotlin/{pkg_path}/{main_cls}.kt",
-        ): (
-            f"package {pkg}\n\n"
-            f"import net.neoforged.bus.api.IEventBus\n"
-            f"import net.neoforged.fml.common.Mod\n\n"
-            f"@Mod(Constants.MOD_ID)\n"
-            f"object {main_cls} {{\n"
-            f"    init {{\n"
-            f'        Constants.LOG.info("Hello NeoForge world!")\n'
-            f"        CommonClass.init()\n"
-            f"    }}\n"
-            f"}}\n"
-        ),
-        (
-            f"neoforge/src/main/java/{pkg_path}/platform/NeoForgePlatformHelper.java",
-            f"neoforge/src/main/kotlin/{pkg_path}/platform/NeoForgePlatformHelper.kt",
-        ): (
-            f"package {pkg}.platform\n\n"
-            f"import {pkg}.platform.services.IPlatformHelper\n"
-            f"import net.neoforged.fml.ModList\n"
-            f"import net.neoforged.fml.loading.FMLLoader\n"
-            f"import net.neoforged.fml.loading.FMLPaths\n"
-            f"import java.nio.file.Path\n\n"
-            f"class NeoForgePlatformHelper : IPlatformHelper {{\n"
-            f"    override fun getConfigDirectory(): Path = FMLPaths.CONFIGDIR.get()\n"
-            f'    override fun getPlatformName(): String = "NeoForge"\n'
-            f"    override fun isModLoaded(modId: String): Boolean = ModList.get().isLoaded(modId)\n"
-            f"    override fun isDevelopmentEnvironment(): Boolean = !FMLLoader.getCurrent().isProduction\n"
-            f"}}\n"
-        ),
-    }
+            if config.use_config_builder
+            else ""
+        )
+        cb_common_prop = "    lateinit var CONFIG: ModConfig\n\n" if config.use_config_builder else ""
+        cb_common_init = (
+            "        CONFIG = ConfigBuilder.builder(::ModConfig)\n"
+            '            .path(Services.PLATFORM.getConfigDirectory().resolve("${Constants.MOD_ID}.properties"))\n'
+            "            .build()\n"
+            '        Constants.LOG.info("Loaded config (enabled={})", CONFIG.enabled.get())\n\n'
+            if config.use_config_builder
+            else ""
+        )
+        kotlin_sources.update(
+            {
+                (
+                    f"common/src/main/java/{pkg_path}/platform/services/IPlatformHelper.java",
+                    f"common/src/main/kotlin/{pkg_path}/platform/services/IPlatformHelper.kt",
+                ): (
+                    f"package {pkg}.platform.services\n\n"
+                    f"import java.nio.file.Path\n\n"
+                    f"interface IPlatformHelper {{\n"
+                    f"    fun getConfigDirectory(): Path\n"
+                    f"    fun getPlatformName(): String\n"
+                    f"    fun isModLoaded(modId: String): Boolean\n"
+                    f"    fun isDevelopmentEnvironment(): Boolean\n\n"
+                    f"    fun getEnvironmentName(): String {{\n"
+                    f'        return if (isDevelopmentEnvironment()) "development" else "production"\n'
+                    f"    }}\n"
+                    f"}}\n"
+                ),
+                (
+                    f"common/src/main/java/{pkg_path}/platform/Services.java",
+                    f"common/src/main/kotlin/{pkg_path}/platform/Services.kt",
+                ): (
+                    f"package {pkg}.platform\n\n"
+                    f"import {pkg}.Constants\n"
+                    f"import {pkg}.platform.services.IPlatformHelper\n"
+                    f"import java.util.ServiceLoader\n\n"
+                    f"object Services {{\n"
+                    f"    @JvmField\n"
+                    f"    val PLATFORM: IPlatformHelper = load(IPlatformHelper::class.java)\n\n"
+                    f"    fun <T> load(clazz: Class<T>): T {{\n"
+                    f"        val loadedService = ServiceLoader.load(clazz, Services::class.java.classLoader)\n"
+                    f"            .findFirst()\n"
+                    f'            .orElseThrow {{ NullPointerException("Failed to load service for ${{clazz.name}}") }}\n'
+                    f'        Constants.LOG.debug("Loaded {{}} for service {{}}", loadedService, clazz)\n'
+                    f"        return loadedService\n"
+                    f"    }}\n"
+                    f"}}\n"
+                ),
+                (
+                    f"common/src/main/java/{pkg_path}/CommonClass.java",
+                    f"common/src/main/kotlin/{pkg_path}/CommonClass.kt",
+                ): (
+                    f"package {pkg}\n\n"
+                    f"{cb_common_imports}"
+                    f"import {pkg}.platform.Services\n"
+                    f"import net.minecraft.core.registries.BuiltInRegistries\n"
+                    f"import net.minecraft.world.item.Items\n\n"
+                    f"object CommonClass {{\n"
+                    f"{cb_common_prop}"
+                    f"    fun init() {{\n"
+                    f"{cb_common_init}"
+                    f"        Constants.LOG.info(\n"
+                    f'            "Hello from Common init on {{}}! we are currently in a {{}} environment!",\n'
+                    f"            Services.PLATFORM.getPlatformName(),\n"
+                    f"            Services.PLATFORM.getEnvironmentName()\n"
+                    f"        )\n"
+                    f'        Constants.LOG.info("The ID for diamonds is {{}}", BuiltInRegistries.ITEM.getKey(Items.DIAMOND))\n\n'
+                    f'        if (Services.PLATFORM.isModLoaded("{config.mod_id}")) {{\n'
+                    f'            Constants.LOG.info("Hello to {config.mod_id}")\n'
+                    f"        }}\n"
+                    f"    }}\n"
+                    f"}}\n"
+                ),
+                (
+                    f"fabric/src/main/java/{pkg_path}/{main_cls}.java",
+                    f"fabric/src/main/kotlin/{pkg_path}/{main_cls}.kt",
+                ): (
+                    f"package {pkg}\n\n"
+                    f"import net.fabricmc.api.ModInitializer\n\n"
+                    f"object {main_cls} : ModInitializer {{\n"
+                    f"    override fun onInitialize() {{\n"
+                    f'        Constants.LOG.info("Hello Fabric world!")\n'
+                    f"        CommonClass.init()\n"
+                    f"    }}\n"
+                    f"}}\n"
+                ),
+                (
+                    f"fabric/src/main/java/{pkg_path}/platform/FabricPlatformHelper.java",
+                    f"fabric/src/main/kotlin/{pkg_path}/platform/FabricPlatformHelper.kt",
+                ): (
+                    f"package {pkg}.platform\n\n"
+                    f"import {pkg}.platform.services.IPlatformHelper\n"
+                    f"import net.fabricmc.loader.api.FabricLoader\n"
+                    f"import java.nio.file.Path\n\n"
+                    f"class FabricPlatformHelper : IPlatformHelper {{\n"
+                    f"    override fun getConfigDirectory(): Path = FabricLoader.getInstance().configDir\n"
+                    f'    override fun getPlatformName(): String = "Fabric"\n'
+                    f"    override fun isModLoaded(modId: String): Boolean = FabricLoader.getInstance().isModLoaded(modId)\n"
+                    f"    override fun isDevelopmentEnvironment(): Boolean = FabricLoader.getInstance().isDevelopmentEnvironment\n"
+                    f"}}\n"
+                ),
+                (
+                    f"neoforge/src/main/java/{pkg_path}/{main_cls}.java",
+                    f"neoforge/src/main/kotlin/{pkg_path}/{main_cls}.kt",
+                ): (
+                    f"package {pkg}\n\n"
+                    f"import net.neoforged.bus.api.IEventBus\n"
+                    f"import net.neoforged.fml.common.Mod\n\n"
+                    f"@Mod(Constants.MOD_ID)\n"
+                    f"object {main_cls} {{\n"
+                    f"    init {{\n"
+                    f'        Constants.LOG.info("Hello NeoForge world!")\n'
+                    f"        CommonClass.init()\n"
+                    f"    }}\n"
+                    f"}}\n"
+                ),
+                (
+                    f"neoforge/src/main/java/{pkg_path}/platform/NeoForgePlatformHelper.java",
+                    f"neoforge/src/main/kotlin/{pkg_path}/platform/NeoForgePlatformHelper.kt",
+                ): (
+                    f"package {pkg}.platform\n\n"
+                    f"import {pkg}.platform.services.IPlatformHelper\n"
+                    f"import net.neoforged.fml.ModList\n"
+                    f"import net.neoforged.fml.loading.FMLLoader\n"
+                    f"import net.neoforged.fml.loading.FMLPaths\n"
+                    f"import java.nio.file.Path\n\n"
+                    f"class NeoForgePlatformHelper : IPlatformHelper {{\n"
+                    f"    override fun getConfigDirectory(): Path = FMLPaths.CONFIGDIR.get()\n"
+                    f'    override fun getPlatformName(): String = "NeoForge"\n'
+                    f"    override fun isModLoaded(modId: String): Boolean = ModList.get().isLoaded(modId)\n"
+                    f"    override fun isDevelopmentEnvironment(): Boolean = !FMLLoader.getCurrent().isProduction\n"
+                    f"}}\n"
+                ),
+                (
+                    f"forge/src/main/java/{pkg_path}/{main_cls}.java",
+                    f"forge/src/main/kotlin/{pkg_path}/{main_cls}.kt",
+                ): (
+                    f"package {pkg}\n\n"
+                    f"import net.minecraftforge.fml.common.Mod\n"
+                    f"import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext\n\n"
+                    f"@Mod(Constants.MOD_ID)\n"
+                    f"class {main_cls}(context: FMLJavaModLoadingContext) {{\n"
+                    f"    init {{\n"
+                    f'        Constants.LOG.info("Hello Forge world!")\n'
+                    f"        CommonClass.init()\n"
+                    f"    }}\n"
+                    f"}}\n"
+                ),
+                (
+                    f"forge/src/main/java/{pkg_path}/platform/ForgePlatformHelper.java",
+                    f"forge/src/main/kotlin/{pkg_path}/platform/ForgePlatformHelper.kt",
+                ): (
+                    f"package {pkg}.platform\n\n"
+                    f"import {pkg}.platform.services.IPlatformHelper\n"
+                    f"import net.minecraftforge.fml.ModList\n"
+                    f"import net.minecraftforge.fml.loading.FMLLoader\n"
+                    f"import net.minecraftforge.fml.loading.FMLPaths\n"
+                    f"import java.nio.file.Path\n\n"
+                    f"class ForgePlatformHelper : IPlatformHelper {{\n"
+                    f"    override fun getConfigDirectory(): Path = FMLPaths.CONFIGDIR.get()\n"
+                    f'    override fun getPlatformName(): String = "Forge"\n'
+                    f"    override fun isModLoaded(modId: String): Boolean = ModList.isLoaded(modId)\n"
+                    f"    override fun isDevelopmentEnvironment(): Boolean = !FMLLoader.isProduction()\n"
+                    f"}}\n"
+                ),
+            }
+        )
 
     for (java_path, kt_path), kt_source in kotlin_sources.items():
         if java_path in output_files:
             output_files.pop(java_path)
-            if java_path not in removed_paths:
-                removed_paths.append(java_path)
+            _record_removed(java_path, removed_paths)
             output_files[kt_path] = kt_source.encode("utf-8")
-            if kt_path not in created_paths:
-                created_paths.append(kt_path)
+            _record_created(kt_path, created_paths)
 
 
 def _extract_groovy_plugin_version(text: str, plugin_id: str, default: str) -> str:
@@ -1515,6 +2610,12 @@ def _apply_kotlin_dsl(
     modified_paths: list[str],
 ) -> None:
     """Convert Groovy Gradle build scripts (.gradle) to Kotlin DSL (.gradle.kts)."""
+    selected_loaders = parse_loaders(config.loaders)
+    is_single = len(selected_loaders) == 1
+    has_fabric = "fabric" in selected_loaders
+    has_neoforge = "neoforge" in selected_loaders
+    has_forge = "forge" in selected_loaders
+
     settings_txt = output_files.get("settings.gradle", b"").decode("utf-8", errors="replace")
     root_bg_txt = output_files.get("build.gradle", b"").decode("utf-8", errors="replace")
     common_bg_txt = output_files.get("common/build.gradle", b"").decode("utf-8", errors="replace")
@@ -1524,6 +2625,7 @@ def _apply_kotlin_dsl(
     )
     loom_ver = _extract_groovy_plugin_version(root_bg_txt, "net.fabricmc.fabric-loom", "1.18.1")
     moddev_ver = _extract_groovy_plugin_version(root_bg_txt, "net.neoforged.moddev", "2.0.147")
+    fg_ver = _extract_groovy_plugin_version(root_bg_txt, "net.minecraftforge.gradle", "7.0.41")
     shadow_ver = _extract_groovy_plugin_version(root_bg_txt, "com.gradleup.shadow", "9.6.1")
     mod_plugin_ver = _extract_groovy_plugin_version(root_bg_txt, "io.github.xorberto.mod", "1.0.0")
     kotlin_ver = _extract_groovy_plugin_version(root_bg_txt, "org.jetbrains.kotlin.jvm", "2.4.21")
@@ -1534,6 +2636,35 @@ def _apply_kotlin_dsl(
     mixinextras_ver = m_me.group(1) if m_me else "0.5.3"
     m_asm = re.search(r"""org\.ow2\.asm:\$\{artifact\}:([^'"]+)""", common_bg_txt)
     asm_ver = m_asm.group(1) if m_asm else "9.11.1"
+
+    fabric_repo_kts = (
+        "        exclusiveContent {\n"
+        "            forRepository {\n"
+        "                maven {\n"
+        '                    name = "Fabric"\n'
+        '                    url = uri("https://maven.fabricmc.net")\n'
+        "                }\n"
+        "            }\n"
+        "            filter {\n"
+        '                includeGroupAndSubgroups("net.fabricmc")\n'
+        "            }\n"
+        "        }\n"
+        if has_fabric
+        else ""
+    )
+    forge_repo_kts = (
+        "        maven {\n"
+        '            name = "Forge"\n'
+        '            url = uri("https://maven.minecraftforge.net")\n'
+        "        }\n"
+        if has_forge
+        else ""
+    )
+    include_lines = (
+        ""
+        if is_single
+        else 'include("common")\n' + "".join(f'include("{loader}")\n' for loader in selected_loaders)
+    )
 
     settings_kts = (
         "pluginManagement {\n"
@@ -1555,67 +2686,60 @@ def _apply_kotlin_dsl(
         '                includeGroupAndSubgroups("io.github.xorberto")\n'
         "            }\n"
         "        }\n"
-        "        exclusiveContent {\n"
-        "            forRepository {\n"
-        "                maven {\n"
-        '                    name = "Fabric"\n'
-        '                    url = uri("https://maven.fabricmc.net")\n'
-        "                }\n"
-        "            }\n"
-        "            filter {\n"
-        '                includeGroupAndSubgroups("net.fabricmc")\n'
-        "            }\n"
-        "        }\n"
+        f"{fabric_repo_kts}"
+        f"{forge_repo_kts}"
         "    }\n"
         "}\n\n"
         "plugins {\n"
         f'    id("org.gradle.toolchains.foojay-resolver-convention") version "{foojay_ver}"\n'
         "}\n\n"
         f'rootProject.name = "{config.mod_id}"\n'
-        'include("common")\n'
-        'include("fabric")\n'
-        'include("neoforge")\n'
+        f"{include_lines}"
     )
 
-    kotlin_plugin_decl = (
-        f'    id("org.jetbrains.kotlin.jvm") version "{kotlin_ver}" apply false\n'
-        if config.use_kotlin
-        else ""
-    )
-    kotlin_expand_entries = (
-        '                "fabric_language_kotlin_version" to project.property("fabric_language_kotlin_version"),\n'
-        '                "kotlin_for_forge_version" to project.property("kotlin_for_forge_version"),\n'
-        '                "kotlin_for_forge_loader_range" to project.property("kotlin_for_forge_loader_range"),\n'
-        if config.use_kotlin
-        else ""
-    )
+    indent = "                " if is_single else "                "
+    loader_expand_entries = ""
+    if has_fabric:
+        loader_expand_entries += (
+            '                "fabric_version" to project.property("fabric_api_version"),\n'
+            '                "fabric_api_version" to project.property("fabric_api_version"),\n'
+            '                "fabric_loader_version" to project.property("fabric_loader_version"),\n'
+        )
+    if has_neoforge:
+        loader_expand_entries += (
+            '                "neoforge_version" to project.property("neoforge_version"),\n'
+            '                "neoforge_loader_version_range" to project.property("neoforge_loader_version_range"),\n'
+        )
+    if has_forge:
+        loader_expand_entries += (
+            '                "forge_version" to project.property("forge_version"),\n'
+            '                "forge_loader_version_range" to project.property("forge_loader_version_range"),\n'
+        )
 
-    root_kts = (
-        "plugins {\n"
-        f'    id("net.fabricmc.fabric-loom") version "{loom_ver}" apply false\n'
-        f'    id("net.neoforged.moddev") version "{moddev_ver}" apply false\n'
-        f'    id("com.gradleup.shadow") version "{shadow_ver}" apply false\n'
-        f"{kotlin_plugin_decl}"
-        f'    id("io.github.xorberto.mod") version "{mod_plugin_ver}" apply false\n'
-        "}\n\n"
-        "subprojects {\n"
-        "    afterEvaluate {\n"
+    kotlin_expand_entries = ""
+    if config.use_kotlin:
+        if has_fabric:
+            kotlin_expand_entries += '                "fabric_language_kotlin_version" to project.property("fabric_language_kotlin_version"),\n'
+        if has_neoforge:
+            kotlin_expand_entries += '                "kotlin_for_neoforge_version" to project.property("kotlin_for_neoforge_version"),\n'
+        if has_forge:
+            kotlin_expand_entries += '                "kotlin_for_forge_version" to project.property("kotlin_for_forge_version"),\n'
+        if has_neoforge or has_forge:
+            kotlin_expand_entries += '                "kotlin_for_forge_loader_range" to project.property("kotlin_for_forge_loader_range"),\n'
+
+    process_resources_body = (
         "        tasks.withType<ProcessResources>().configureEach {\n"
         "            val expandProps = mapOf<String, Any?>(\n"
         '                "version" to project.version,\n'
         '                "group" to project.group,\n'
         '                "minecraft_version" to project.property("minecraft_version"),\n'
         '                "minecraft_version_range" to project.property("minecraft_version_range"),\n'
-        '                "fabric_version" to project.property("fabric_api_version"),\n'
-        '                "fabric_api_version" to project.property("fabric_api_version"),\n'
-        '                "fabric_loader_version" to project.property("fabric_loader_version"),\n'
+        f"{loader_expand_entries}"
         '                "mod_name" to project.property("mod_name"),\n'
         '                "mod_author" to project.property("mod_author"),\n'
         '                "mod_id" to project.property("mod_id"),\n'
         '                "license" to project.property("license"),\n'
         '                "description" to (project.findProperty("description")?.toString() ?: ""),\n'
-        '                "neoforge_version" to project.property("neoforge_version"),\n'
-        '                "neoforge_loader_version_range" to project.property("neoforge_loader_version_range"),\n'
         '                "credits" to (project.findProperty("credits")?.toString() ?: ""),\n'
         '                "display_url" to (project.findProperty("display_url")?.toString() ?: ""),\n'
         '                "sources_url" to (project.findProperty("sources_url")?.toString() ?: ""),\n'
@@ -1627,111 +2751,252 @@ def _apply_kotlin_dsl(
         "            val jsonExpandProps = expandProps.mapValues { (_, value) ->\n"
         '                if (value is String) value.replace("\\n", "\\\\\\\\n") else value\n'
         "            }\n\n"
-        '            filesMatching(listOf("META-INF/mods.toml", "META-INF/neoforge.mods.toml")) {\n'
-        "                expand(expandProps)\n"
-        "                filter { line ->\n"
-        '                    if (Regex("^\\\\s*[A-Za-z0-9_]+\\\\s*=\\\\s*\\"\\\\s*\\"(\\\\s*#.*)?$").matches(line)) null else line\n'
-        "                }\n"
-        "            }\n\n"
-        '            filesMatching(listOf("pack.mcmeta", "fabric.mod.json", "*.mixins.json")) {\n'
-        "                expand(jsonExpandProps)\n"
-        "            }\n\n"
-        "            inputs.properties(expandProps)\n\n"
-        "            doLast {\n"
-        '                val fabricModJson = file("$destinationDir/fabric.mod.json")\n'
-        "                if (fabricModJson.exists()) {\n"
-        '                    @Suppress("UNCHECKED_CAST")\n'
-        "                    val json = groovy.json.JsonSlurper().parse(fabricModJson) as MutableMap<String, Any?>\n"
-        '                    val contact = json["contact"] as? MutableMap<String, Any?>\n'
-        "                    if (contact != null) {\n"
-        "                        contact.values.removeIf { it is String && it.isBlank() }\n"
-        "                        if (contact.isEmpty()) {\n"
-        '                            json.remove("contact")\n'
-        "                        }\n"
-        "                    }\n"
-        "                    fabricModJson.writeText(\n"
-        '                        groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(json)) + "\\n",\n'
-        "                        Charsets.UTF_8\n"
-        "                    )\n"
-        "                }\n"
-        "            }\n"
-        "        }\n"
-        "    }\n"
-        "}\n"
     )
 
-    kotlin_apply = '    id("org.jetbrains.kotlin.jvm")\n' if config.use_kotlin else ""
+    if is_single:
+        loader = selected_loaders[0]
+        if loader == "fabric":
+            plugins_block = (
+                "plugins {\n"
+                f'    id("net.fabricmc.fabric-loom") version "{loom_ver}"\n'
+                + (f'    id("com.gradleup.shadow") version "{shadow_ver}"\n' if config.use_config_builder else "")
+                + (f'    id("org.jetbrains.kotlin.jvm") version "{kotlin_ver}"\n' if config.use_kotlin else "")
+                + f'    id("io.github.xorberto.mod") version "{mod_plugin_ver}"\n'
+                "}\n\n"
+            )
+            extra_kts = ""
+            matchers_kts = (
+                '            filesMatching(listOf("pack.mcmeta", "fabric.mod.json", "*.mixins.json")) {\n'
+                "                expand(jsonExpandProps)\n"
+                "            }\n\n"
+                "            inputs.properties(expandProps)\n\n"
+                "            doLast {\n"
+                '                val fabricModJson = file("$destinationDir/fabric.mod.json")\n'
+                "                if (fabricModJson.exists()) {\n"
+                '                    @Suppress("UNCHECKED_CAST")\n'
+                "                    val json = groovy.json.JsonSlurper().parse(fabricModJson) as MutableMap<String, Any?>\n"
+                '                    val contact = json["contact"] as? MutableMap<String, Any?>\n'
+                "                    if (contact != null) {\n"
+                "                        contact.values.removeIf { it is String && it.isBlank() }\n"
+                "                        if (contact.isEmpty()) {\n"
+                '                            json.remove("contact")\n'
+                "                        }\n"
+                "                    }\n"
+                "                    fabricModJson.writeText(\n"
+                '                        groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(json)) + "\\n",\n'
+                "                        Charsets.UTF_8\n"
+                "                    )\n"
+                "                }\n"
+                "            }\n"
+            )
+        elif loader == "neoforge":
+            plugins_block = (
+                "plugins {\n"
+                f'    id("net.neoforged.moddev") version "{moddev_ver}"\n'
+                + (f'    id("com.gradleup.shadow") version "{shadow_ver}"\n' if config.use_config_builder else "")
+                + (f'    id("org.jetbrains.kotlin.jvm") version "{kotlin_ver}"\n' if config.use_kotlin else "")
+                + f'    id("io.github.xorberto.mod") version "{mod_plugin_ver}"\n'
+                "}\n\n"
+            )
+            extra_kts = (
+                'val modId = project.property("mod_id").toString()\n\n'
+                "neoForge {\n"
+                "    runs {\n"
+                '        register("data") {\n'
+                "            clientData()\n"
+                '            gameDirectory.set(file("run/data"))\n'
+                "            programArguments.addAll(\n"
+                '                "--mod", modId,\n'
+                '                "--all",\n'
+                '                "--output", file("src/generated/resources/").absolutePath,\n'
+                '                "--existing", file("src/main/resources/").absolutePath\n'
+                "            )\n"
+                "        }\n"
+                "    }\n"
+                "}\n\n"
+                'sourceSets.named("main") {\n'
+                '    resources.srcDir("src/generated/resources")\n'
+                "}\n\n"
+            )
+            matchers_kts = (
+                '            filesMatching(listOf("META-INF/neoforge.mods.toml")) {\n'
+                "                expand(expandProps)\n"
+                "                filter { line ->\n"
+                '                    if (Regex("^\\\\s*[A-Za-z0-9_]+\\\\s*=\\\\s*\\"\\\\s*\\"(\\\\s*#.*)?$").matches(line)) null else line\n'
+                "                }\n"
+                "            }\n\n"
+                '            filesMatching(listOf("pack.mcmeta", "*.mixins.json")) {\n'
+                "                expand(jsonExpandProps)\n"
+                "            }\n\n"
+                "            inputs.properties(expandProps)\n"
+            )
+        else:  # forge
+            plugins_block = (
+                "plugins {\n"
+                f'    id("net.minecraftforge.gradle") version "{fg_ver}"\n'
+                + (f'    id("com.gradleup.shadow") version "{shadow_ver}"\n' if config.use_config_builder else "")
+                + (f'    id("org.jetbrains.kotlin.jvm") version "{kotlin_ver}"\n' if config.use_kotlin else "")
+                + f'    id("io.github.xorberto.mod") version "{mod_plugin_ver}"\n'
+                "}\n\n"
+            )
+            extra_kts = ""
+            matchers_kts = (
+                '            filesMatching(listOf("META-INF/mods.toml")) {\n'
+                "                expand(expandProps)\n"
+                "                filter { line ->\n"
+                '                    if (Regex("^\\\\s*[A-Za-z0-9_]+\\\\s*=\\\\s*\\"\\\\s*\\"(\\\\s*#.*)?$").matches(line)) null else line\n'
+                "                }\n"
+                "            }\n\n"
+                '            filesMatching(listOf("pack.mcmeta", "*.mixins.json")) {\n'
+                "                expand(jsonExpandProps)\n"
+                "            }\n\n"
+                "            inputs.properties(expandProps)\n"
+            )
 
-    common_kts = (
-        "plugins {\n"
-        '    id("net.neoforged.moddev")\n'
-        f"{kotlin_apply}"
-        '    id("io.github.xorberto.mod")\n'
-        "}\n\n"
-        "dependencies {\n"
-        f'    compileOnly("net.fabricmc:sponge-mixin:{sponge_mixin_ver}")\n'
-        f'    compileOnly("io.github.llamalad7:mixinextras-common:{mixinextras_ver}")\n'
-        f'    annotationProcessor("io.github.llamalad7:mixinextras-common:{mixinextras_ver}")\n\n'
-        "    constraints {\n"
-        '        listOf("asm", "asm-tree", "asm-commons", "asm-util", "asm-analysis").forEach { artifact ->\n'
-        f'            add("compileOnly", "org.ow2.asm:$artifact:{asm_ver}")\n'
-        "        }\n"
-        "    }\n"
-        "}\n"
-    )
+        root_kts = (
+            plugins_block
+            + extra_kts
+            + "afterEvaluate {\n"
+            + process_resources_body
+            + matchers_kts
+            + "        }\n"
+            + "}\n"
+        )
+        kts_map = {
+            "settings.gradle": ("settings.gradle.kts", settings_kts),
+            "build.gradle": ("build.gradle.kts", root_kts),
+        }
+    else:
+        root_plugins = ["plugins {\n"]
+        if has_fabric:
+            root_plugins.append(f'    id("net.fabricmc.fabric-loom") version "{loom_ver}" apply false\n')
+        root_plugins.append(f'    id("net.neoforged.moddev") version "{moddev_ver}" apply false\n')
+        if has_forge:
+            root_plugins.append(f'    id("net.minecraftforge.gradle") version "{fg_ver}" apply false\n')
+        root_plugins.append(f'    id("com.gradleup.shadow") version "{shadow_ver}" apply false\n')
+        if config.use_kotlin:
+            root_plugins.append(f'    id("org.jetbrains.kotlin.jvm") version "{kotlin_ver}" apply false\n')
+        root_plugins.append(f'    id("io.github.xorberto.mod") version "{mod_plugin_ver}" apply false\n')
+        root_plugins.append("}\n\n")
 
-    fabric_kts = (
-        "plugins {\n"
-        '    id("net.fabricmc.fabric-loom")\n'
-        '    id("com.gradleup.shadow")\n'
-        f"{kotlin_apply}"
-        '    id("io.github.xorberto.mod")\n'
-        "}\n"
-    )
+        root_kts = (
+            "".join(root_plugins)
+            + "subprojects {\n"
+            + "    afterEvaluate {\n"
+            + process_resources_body
+            + '            filesMatching(listOf("META-INF/mods.toml", "META-INF/neoforge.mods.toml")) {\n'
+            + "                expand(expandProps)\n"
+            + "                filter { line ->\n"
+            + '                    if (Regex("^\\\\s*[A-Za-z0-9_]+\\\\s*=\\\\s*\\"\\\\s*\\"(\\\\s*#.*)?$").matches(line)) null else line\n'
+            + "                }\n"
+            + "            }\n\n"
+            + '            filesMatching(listOf("pack.mcmeta", "fabric.mod.json", "*.mixins.json")) {\n'
+            + "                expand(jsonExpandProps)\n"
+            + "            }\n\n"
+            + "            inputs.properties(expandProps)\n\n"
+            + "            doLast {\n"
+            + '                val fabricModJson = file("$destinationDir/fabric.mod.json")\n'
+            + "                if (fabricModJson.exists()) {\n"
+            + '                    @Suppress("UNCHECKED_CAST")\n'
+            + "                    val json = groovy.json.JsonSlurper().parse(fabricModJson) as MutableMap<String, Any?>\n"
+            + '                    val contact = json["contact"] as? MutableMap<String, Any?>\n'
+            + "                    if (contact != null) {\n"
+            + "                        contact.values.removeIf { it is String && it.isBlank() }\n"
+            + "                        if (contact.isEmpty()) {\n"
+            + '                            json.remove("contact")\n'
+            + "                        }\n"
+            + "                    }\n"
+            + "                    fabricModJson.writeText(\n"
+            + '                        groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(json)) + "\\n",\n'
+            + "                        Charsets.UTF_8\n"
+            + "                    )\n"
+            + "                }\n"
+            + "            }\n"
+            + "        }\n"
+            + "    }\n"
+            + "}\n"
+        )
 
-    neoforge_kts = (
-        "plugins {\n"
-        '    id("net.neoforged.moddev")\n'
-        '    id("com.gradleup.shadow")\n'
-        f"{kotlin_apply}"
-        '    id("io.github.xorberto.mod")\n'
-        "}\n\n"
-        "val modId = project.property(\"mod_id\").toString()\n\n"
-        "neoForge {\n"
-        "    runs {\n"
-        '        register("data") {\n'
-        "            clientData()\n"
-        '            gameDirectory.set(file("run/data"))\n'
-        "            programArguments.addAll(\n"
-        '                "--mod", modId,\n'
-        '                "--all",\n'
-        '                "--output", file("src/generated/resources/").absolutePath,\n'
-        '                "--existing", file("src/main/resources/").absolutePath\n'
-        "            )\n"
-        "        }\n"
-        "    }\n"
-        "}\n\n"
-        'sourceSets.named("main") {\n'
-        '    resources.srcDir("src/generated/resources")\n'
-        "}\n"
-    )
+        kotlin_apply = '    id("org.jetbrains.kotlin.jvm")\n' if config.use_kotlin else ""
 
-    kts_map = {
-        "settings.gradle": ("settings.gradle.kts", settings_kts),
-        "build.gradle": ("build.gradle.kts", root_kts),
-        "common/build.gradle": ("common/build.gradle.kts", common_kts),
-        "fabric/build.gradle": ("fabric/build.gradle.kts", fabric_kts),
-        "neoforge/build.gradle": ("neoforge/build.gradle.kts", neoforge_kts),
-    }
+        common_kts = (
+            "plugins {\n"
+            '    id("net.neoforged.moddev")\n'
+            f"{kotlin_apply}"
+            '    id("io.github.xorberto.mod")\n'
+            "}\n\n"
+            "dependencies {\n"
+            f'    compileOnly("net.fabricmc:sponge-mixin:{sponge_mixin_ver}")\n'
+            f'    compileOnly("io.github.llamalad7:mixinextras-common:{mixinextras_ver}")\n'
+            f'    annotationProcessor("io.github.llamalad7:mixinextras-common:{mixinextras_ver}")\n\n'
+            "    constraints {\n"
+            '        listOf("asm", "asm-tree", "asm-commons", "asm-util", "asm-analysis").forEach { artifact ->\n'
+            f'            add("compileOnly", "org.ow2.asm:$artifact:{asm_ver}")\n'
+            "        }\n"
+            "    }\n"
+            "}\n"
+        )
+
+        fabric_kts = (
+            "plugins {\n"
+            '    id("net.fabricmc.fabric-loom")\n'
+            '    id("com.gradleup.shadow")\n'
+            f"{kotlin_apply}"
+            '    id("io.github.xorberto.mod")\n'
+            "}\n"
+        )
+
+        neoforge_kts = (
+            "plugins {\n"
+            '    id("net.neoforged.moddev")\n'
+            '    id("com.gradleup.shadow")\n'
+            f"{kotlin_apply}"
+            '    id("io.github.xorberto.mod")\n'
+            "}\n\n"
+            "val modId = project.property(\"mod_id\").toString()\n\n"
+            "neoForge {\n"
+            "    runs {\n"
+            '        register("data") {\n'
+            "            clientData()\n"
+            '            gameDirectory.set(file("run/data"))\n'
+            "            programArguments.addAll(\n"
+            '                "--mod", modId,\n'
+            '                "--all",\n'
+            '                "--output", file("src/generated/resources/").absolutePath,\n'
+            '                "--existing", file("src/main/resources/").absolutePath\n'
+            "            )\n"
+            "        }\n"
+            "    }\n"
+            "}\n\n"
+            'sourceSets.named("main") {\n'
+            '    resources.srcDir("src/generated/resources")\n'
+            "}\n"
+        )
+
+        forge_kts = (
+            "plugins {\n"
+            '    id("net.minecraftforge.gradle")\n'
+            '    id("com.gradleup.shadow")\n'
+            f"{kotlin_apply}"
+            '    id("io.github.xorberto.mod")\n'
+            "}\n"
+        )
+
+        kts_map = {
+            "settings.gradle": ("settings.gradle.kts", settings_kts),
+            "build.gradle": ("build.gradle.kts", root_kts),
+            "common/build.gradle": ("common/build.gradle.kts", common_kts),
+            "fabric/build.gradle": ("fabric/build.gradle.kts", fabric_kts),
+            "neoforge/build.gradle": ("neoforge/build.gradle.kts", neoforge_kts),
+            "forge/build.gradle": ("forge/build.gradle.kts", forge_kts),
+        }
 
     for groovy_path, (kts_path, kts_content) in kts_map.items():
         if groovy_path in output_files:
             output_files.pop(groovy_path)
-            if groovy_path not in removed_paths:
-                removed_paths.append(groovy_path)
+            _record_removed(groovy_path, removed_paths)
             output_files[kts_path] = kts_content.encode("utf-8")
-            if kts_path not in created_paths:
-                created_paths.append(kts_path)
+            _record_created(kts_path, created_paths)
 
     if ".gitattributes" in output_files:
         ga_text = output_files[".gitattributes"].decode("utf-8", errors="replace")
@@ -1741,8 +3006,7 @@ def _apply_kotlin_dsl(
                 "*.gradle text eol=crlf\n*.gradle.kts text eol=lf",
             )
             output_files[".gitattributes"] = ga_text.encode("utf-8")
-            if ".gitattributes" not in modified_paths:
-                modified_paths.append(".gitattributes")
+            _record_modified(".gitattributes", modified_paths)
 
 
 def transform_project(
@@ -1754,6 +3018,16 @@ def transform_project(
         raise ValueError("Invalid configuration:\n- " + "\n- ".join(errors))
 
     normalized_input = {_normalize_rel_path(k): v for k, v in files.items()}
+    selected_loaders = parse_loaders(config.loaders)
+    available_loaders = detect_available_loaders(normalized_input)
+    if available_loaders:
+        missing = [l for l in selected_loaders if l not in available_loaders]
+        if missing:
+            raise ValueError(
+                f"Selected loader(s) not available in this template: {', '.join(missing)}. "
+                f"Available loaders: {', '.join(available_loaders)}."
+            )
+
     meta = detect_template_metadata(normalized_input)
 
     old_mod_id = meta["old_mod_id"]
@@ -1789,6 +3063,11 @@ def transform_project(
     for orig_path in sorted(normalized_input):
         data = normalized_input[orig_path]
         if config.exclude_generator_files and _is_generator_path(orig_path):
+            removed_paths.append(orig_path)
+            continue
+
+        top_dir = orig_path.split("/", 1)[0]
+        if top_dir in SUPPORTED_LOADERS and top_dir not in selected_loaders:
             removed_paths.append(orig_path)
             continue
 
@@ -1888,6 +3167,22 @@ def transform_project(
         created_paths.append("LICENSE")
     output_files["LICENSE"] = license_bytes
 
+    _apply_config_builder_toggle(
+        output_files,
+        config,
+        removed_paths,
+        modified_paths,
+    )
+
+    _apply_loader_selection(
+        output_files,
+        config,
+        renamed_paths,
+        removed_paths,
+        created_paths,
+        modified_paths,
+    )
+
     if config.use_kotlin:
         _apply_kotlin_language(
             output_files,
@@ -1926,6 +3221,8 @@ def transform_project(
         resolved_version=resolved_version,
         resolved_license_spdx=resolved_spdx,
         minecraft_version=mc_version,
+        loaders=selected_loaders,
+        use_config_builder=config.use_config_builder,
         template_metadata=meta,
     )
 

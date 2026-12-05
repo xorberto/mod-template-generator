@@ -29,6 +29,10 @@
   const els = {
     branchSelect: $("branchSelect"),
     branchHint: $("branchHint"),
+    loaderOptions: $("loaderOptions"),
+    loaderNeoforge: $("loaderNeoforge"),
+    loaderForge: $("loaderForge"),
+    loaderFabric: $("loaderFabric"),
     modName: $("modName"),
     modId: $("modId"),
     mavenGroup: $("mavenGroup"),
@@ -53,18 +57,24 @@
     updateJsonUrl: $("updateJsonUrl"),
     sources: $("sources"),
     issues: $("issues"),
+    useConfigBuilder: $("useConfigBuilder"),
     useKotlin: $("useKotlin"),
     useKotlinDsl: $("useKotlinDsl"),
     prevArchive: $("prevArchive"),
     prevVersion: $("prevVersion"),
+    prevLoaders: $("prevLoaders"),
     prevPackagePath: $("prevPackagePath"),
     prevEntrypoint: $("prevEntrypoint"),
     prevMixins: $("prevMixins"),
+    prevFabricAuthorsRow: $("prevFabricAuthorsRow"),
     prevFabricAuthors: $("prevFabricAuthors"),
+    prevNeoforgeAuthorsRow: $("prevNeoforgeAuthorsRow"),
+    prevNeoforgeAuthorsLabel: $("prevNeoforgeAuthorsLabel"),
     prevNeoforgeAuthors: $("prevNeoforgeAuthors"),
     prevDescription: $("prevDescription"),
     prevCredits: $("prevCredits"),
     prevLicense: $("prevLicense"),
+    prevConfigBuilder: $("prevConfigBuilder"),
     prevLanguage: $("prevLanguage"),
     prevBuildScript: $("prevBuildScript"),
     progressBox: $("progressBox"),
@@ -221,8 +231,27 @@
     return true;
   }
 
+  function selectedLoaders() {
+    const loaders = [];
+    if (els.loaderNeoforge.checked) loaders.push("neoforge");
+    if (els.loaderForge.checked) loaders.push("forge");
+    if (els.loaderFabric.checked) loaders.push("fabric");
+    return loaders;
+  }
+
   function validateForm() {
     let ok = true;
+    const loaders = selectedLoaders();
+    const loadersErrEl = $("loadersError");
+    if (!loaders.length) {
+      els.loaderOptions.classList.add("invalid");
+      loadersErrEl.textContent = "Select at least one mod loader.";
+      ok = false;
+    } else {
+      els.loaderOptions.classList.remove("invalid");
+      loadersErrEl.textContent = "";
+    }
+
     const modName = els.modName.value.trim();
     ok = validateField(els.modName, "modNameError", modName ? "" : "Mod Name is required.") && ok;
 
@@ -339,16 +368,44 @@
     const desc = els.description.value.trim();
     const creds = els.credits.value.trim();
 
+    const loaders = selectedLoaders();
+    const loaderLabels = { neoforge: "NeoForge", forge: "Forge", fabric: "Fabric" };
+    const isSingle = loaders.length === 1;
+    const hasFabric = loaders.includes("fabric");
+    const hasNeoforge = loaders.includes("neoforge");
+    const hasForge = loaders.includes("forge");
+
     const langDir = els.useKotlin.checked ? "kotlin" : "java";
     els.prevArchive.textContent = `${modId}-${branch}.zip`;
     els.prevVersion.textContent = computeVersionPreview();
+    if (!loaders.length) {
+      els.prevLoaders.textContent = "None selected";
+    } else if (isSingle) {
+      els.prevLoaders.textContent = `${loaderLabels[loaders[0]]} (Single-loader)`;
+    } else {
+      els.prevLoaders.textContent = loaders.map((l) => loaderLabels[l]).join(", ");
+    }
     els.prevPackagePath.textContent = `src/main/${langDir}/${group.replace(/\./g, "/")}/`;
     els.prevEntrypoint.textContent = `${group}.${mainClass}`;
-    els.prevMixins.textContent = `${modId}.mixins.json, ${modId}.fabric.mixins.json, ${modId}.neoforge.mixins.json`;
+    if (isSingle || !loaders.length) {
+      els.prevMixins.textContent = `${modId}.mixins.json`;
+    } else {
+      els.prevMixins.textContent = [`${modId}.mixins.json`, ...loaders.map((l) => `${modId}.${l}.mixins.json`)].join(", ");
+    }
+    els.prevFabricAuthorsRow.classList.toggle("hidden", !hasFabric);
     els.prevFabricAuthors.textContent = JSON.stringify(effectiveAuthors);
+    els.prevNeoforgeAuthorsRow.classList.toggle("hidden", !(hasNeoforge || hasForge));
+    if (hasNeoforge && hasForge) {
+      els.prevNeoforgeAuthorsLabel.textContent = "NeoForge / Forge Authors";
+    } else if (hasForge) {
+      els.prevNeoforgeAuthorsLabel.textContent = "Forge Authors";
+    } else {
+      els.prevNeoforgeAuthorsLabel.textContent = "NeoForge Authors";
+    }
     els.prevNeoforgeAuthors.textContent = effectiveAuthors.join(", ");
     els.prevDescription.textContent = desc || "—";
     els.prevCredits.textContent = creds || "—";
+    els.prevConfigBuilder.textContent = els.useConfigBuilder.checked ? "Enabled" : "Disabled";
     els.prevLanguage.textContent = els.useKotlin.checked ? "Kotlin" : "Java";
     els.prevBuildScript.textContent = els.useKotlinDsl.checked ? "Kotlin DSL" : "Groovy";
 
@@ -686,6 +743,8 @@
         update_json_url: els.updateJsonUrl.value.trim(),
         sources: els.sources.value.trim(),
         issues: els.issues.value.trim(),
+        loaders: selectedLoaders(),
+        use_config_builder: els.useConfigBuilder.checked,
         use_kotlin: els.useKotlin.checked,
         use_kotlin_dsl: els.useKotlinDsl.checked,
         exclude_generator_files: true,
@@ -801,6 +860,9 @@ _zip_bytes, _summary = core.transform_and_zip(_files, _cfg, root_dir=_root_dir)
 
   for (const inputEl of [
     els.branchSelect,
+    els.loaderNeoforge,
+    els.loaderForge,
+    els.loaderFabric,
     els.authors,
     els.description,
     els.credits,
@@ -811,6 +873,7 @@ _zip_bytes, _summary = core.transform_and_zip(_files, _cfg, root_dir=_root_dir)
     els.updateJsonUrl,
     els.sources,
     els.issues,
+    els.useConfigBuilder,
     els.useKotlin,
     els.useKotlinDsl,
   ]) {
