@@ -1756,7 +1756,7 @@ def _flatten_single_loader(
     moddev_ver = _extract_groovy_plugin_version(root_bg_txt, "net.neoforged.moddev", "2.0.147")
     fg_ver = _extract_groovy_plugin_version(root_bg_txt, "net.minecraftforge.gradle", "7.0.41")
     shadow_ver = _extract_groovy_plugin_version(root_bg_txt, "com.gradleup.shadow", "9.6.1")
-    mod_plugin_ver = _extract_groovy_plugin_version(root_bg_txt, "io.github.xorberto.mod", "1.0.0")
+    mod_plugin_ver = _extract_groovy_plugin_version(root_bg_txt, "io.github.xorberto.mod", "1.1.0")
 
     # 6. Remove all remaining files under common/ and <loader>/
     for path in sorted(list(output_files.keys())):
@@ -2627,7 +2627,7 @@ def _apply_kotlin_dsl(
     moddev_ver = _extract_groovy_plugin_version(root_bg_txt, "net.neoforged.moddev", "2.0.147")
     fg_ver = _extract_groovy_plugin_version(root_bg_txt, "net.minecraftforge.gradle", "7.0.41")
     shadow_ver = _extract_groovy_plugin_version(root_bg_txt, "com.gradleup.shadow", "9.6.1")
-    mod_plugin_ver = _extract_groovy_plugin_version(root_bg_txt, "io.github.xorberto.mod", "1.0.0")
+    mod_plugin_ver = _extract_groovy_plugin_version(root_bg_txt, "io.github.xorberto.mod", "1.1.0")
     kotlin_ver = _extract_groovy_plugin_version(root_bg_txt, "org.jetbrains.kotlin.jvm", "2.4.21")
 
     m_mixin = re.search(r"""sponge-mixin:([^'"]+)""", common_bg_txt)

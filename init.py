@@ -587,7 +587,7 @@ def _gather_config(
             validator=lambda v: core.validate_url(v, "Homepage URL"),
         )
         sources = args.sources.strip() or _prompt_text(
-            "Sources / GitHub URL",
+            "Source URL",
             default=inferred_urls[1],
             validator=lambda v: core.validate_url(v, "Sources URL"),
         )

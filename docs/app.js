@@ -380,8 +380,6 @@
     els.prevVersion.textContent = computeVersionPreview();
     if (!loaders.length) {
       els.prevLoaders.textContent = "None selected";
-    } else if (isSingle) {
-      els.prevLoaders.textContent = `${loaderLabels[loaders[0]]} (Single-loader)`;
     } else {
       els.prevLoaders.textContent = loaders.map((l) => loaderLabels[l]).join(", ");
     }
