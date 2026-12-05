@@ -498,6 +498,7 @@ class TemplateConfig:
     homepage: str = ""
     sources: str = ""
     issues: str = ""
+    update_json_url: str = ""
     use_kotlin: bool = False
     use_kotlin_dsl: bool = False
     exclude_generator_files: bool = True
@@ -539,6 +540,7 @@ class TemplateConfig:
             homepage=str(data.get("homepage", "")).strip(),
             sources=str(data.get("sources", "")).strip(),
             issues=str(data.get("issues", "")).strip(),
+            update_json_url=str(data.get("update_json_url", "")).strip(),
             use_kotlin=bool(data.get("use_kotlin", False)),
             use_kotlin_dsl=bool(data.get("use_kotlin_dsl", False)),
             exclude_generator_files=bool(data.get("exclude_generator_files", True)),
@@ -558,6 +560,7 @@ class TemplateConfig:
             validate_url(self.homepage, "Homepage URL"),
             validate_url(self.sources, "Sources URL"),
             validate_url(self.issues, "Issues URL"),
+            validate_url(self.update_json_url, "Update JSON URL"),
         ):
             if err:
                 errors.append(err)
@@ -837,6 +840,10 @@ def _transform_gradle_properties(
         "mod_id": config.mod_id,
         "license": resolved_spdx,
         "credits": config.credits,
+        "display_url": _escape_properties_value(config.homepage),
+        "sources_url": _escape_properties_value(config.sources),
+        "issue_tracker_url": _escape_properties_value(config.issues),
+        "update_json_url": _escape_properties_value(config.update_json_url),
         "description": _escape_properties_value(config.description),
     }
     out_lines: list[str] = []
@@ -892,17 +899,22 @@ def _transform_fabric_mod_json(
     data = json.loads(text)
     data["authors"] = list(config.authors)
 
-    contact: dict[str, str] = {}
-    if config.homepage:
-        contact["homepage"] = config.homepage
-    if config.sources:
-        contact["sources"] = config.sources
-    if config.issues:
-        contact["issues"] = config.issues
-    if contact:
-        data["contact"] = contact
-    else:
-        data.pop("contact", None)
+    existing_contact = data.get("contact")
+    uses_contact_placeholders = isinstance(existing_contact, dict) and any(
+        isinstance(v, str) and "${" in v for v in existing_contact.values()
+    )
+    if not uses_contact_placeholders:
+        contact: dict[str, str] = {}
+        if config.homepage:
+            contact["homepage"] = config.homepage
+        if config.sources:
+            contact["sources"] = config.sources
+        if config.issues:
+            contact["issues"] = config.issues
+        if contact:
+            data["contact"] = contact
+        else:
+            data.pop("contact", None)
 
     entrypoints = data.get("entrypoints")
     if isinstance(entrypoints, dict):
@@ -954,19 +966,40 @@ def _escape_toml_string(value: str) -> str:
 
 def _transform_mods_toml(text: str, config: TemplateConfig) -> str:
     eol = _detect_line_ending(text)
+    uses_property_placeholders = (
+        "${issue_tracker_url}" in text or "${display_url}" in text
+    )
     out_lines: list[str] = []
     for raw_line in text.splitlines():
         stripped = raw_line.lstrip()
-        if config.issues and re.match(r"#?\s*issueTrackerURL\s*=", stripped):
-            escaped = _escape_toml_string(config.issues)
-            out_lines.append(f'issueTrackerURL = "{escaped}"')
-            continue
-        if config.homepage and re.match(r"#?\s*displayURL\s*=", stripped):
-            escaped = _escape_toml_string(config.homepage)
-            out_lines.append(f'displayURL = "{escaped}"')
-            continue
+        if re.match(r"#?\s*issueTrackerURL\s*=", stripped):
+            if "${" in stripped:
+                out_lines.append(raw_line)
+                continue
+            if config.issues:
+                escaped = _escape_toml_string(config.issues)
+                out_lines.append(f'issueTrackerURL = "{escaped}"')
+                continue
+        if re.match(r"#?\s*displayURL\s*=", stripped):
+            if "${" in stripped:
+                out_lines.append(raw_line)
+                continue
+            if config.homepage:
+                escaped = _escape_toml_string(config.homepage)
+                out_lines.append(f'displayURL = "{escaped}"')
+                continue
+        if re.match(r"#?\s*updateJSONURL\s*=", stripped):
+            if "${" in stripped:
+                out_lines.append(raw_line)
+                continue
+            if config.update_json_url:
+                escaped = _escape_toml_string(config.update_json_url)
+                out_lines.append(f'updateJSONURL = "{escaped}"')
+                continue
         if re.match(r"#?\s*credits\s*=", stripped):
-            if config.credits:
+            if uses_property_placeholders:
+                out_lines.append(raw_line)
+            elif config.credits:
                 out_lines.append('credits="${credits}" #optional')
             else:
                 out_lines.append('#credits="${credits}" #optional')
@@ -1584,6 +1617,10 @@ def _apply_kotlin_dsl(
         '                "neoforge_version" to project.property("neoforge_version"),\n'
         '                "neoforge_loader_version_range" to project.property("neoforge_loader_version_range"),\n'
         '                "credits" to (project.findProperty("credits")?.toString() ?: ""),\n'
+        '                "display_url" to (project.findProperty("display_url")?.toString() ?: ""),\n'
+        '                "sources_url" to (project.findProperty("sources_url")?.toString() ?: ""),\n'
+        '                "issue_tracker_url" to (project.findProperty("issue_tracker_url")?.toString() ?: ""),\n'
+        '                "update_json_url" to (project.findProperty("update_json_url")?.toString() ?: ""),\n'
         f"{kotlin_expand_entries}"
         '                "java_version" to project.property("java_version")\n'
         "            )\n\n"
@@ -1592,11 +1629,32 @@ def _apply_kotlin_dsl(
         "            }\n\n"
         '            filesMatching(listOf("META-INF/mods.toml", "META-INF/neoforge.mods.toml")) {\n'
         "                expand(expandProps)\n"
+        "                filter { line ->\n"
+        '                    if (Regex("^\\\\s*[A-Za-z0-9_]+\\\\s*=\\\\s*\\"\\\\s*\\"(\\\\s*#.*)?$").matches(line)) null else line\n'
+        "                }\n"
         "            }\n\n"
         '            filesMatching(listOf("pack.mcmeta", "fabric.mod.json", "*.mixins.json")) {\n'
         "                expand(jsonExpandProps)\n"
         "            }\n\n"
-        "            inputs.properties(expandProps)\n"
+        "            inputs.properties(expandProps)\n\n"
+        "            doLast {\n"
+        '                val fabricModJson = file("$destinationDir/fabric.mod.json")\n'
+        "                if (fabricModJson.exists()) {\n"
+        '                    @Suppress("UNCHECKED_CAST")\n'
+        "                    val json = groovy.json.JsonSlurper().parse(fabricModJson) as MutableMap<String, Any?>\n"
+        '                    val contact = json["contact"] as? MutableMap<String, Any?>\n'
+        "                    if (contact != null) {\n"
+        "                        contact.values.removeIf { it is String && it.isBlank() }\n"
+        "                        if (contact.isEmpty()) {\n"
+        '                            json.remove("contact")\n'
+        "                        }\n"
+        "                    }\n"
+        "                    fabricModJson.writeText(\n"
+        '                        groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(json)) + "\\n",\n'
+        "                        Charsets.UTF_8\n"
+        "                    )\n"
+        "                }\n"
+        "            }\n"
         "        }\n"
         "    }\n"
         "}\n"

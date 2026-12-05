@@ -323,6 +323,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--homepage", default="", help="Optional homepage URL.")
     parser.add_argument("--sources", default="", help="Optional sources/GitHub URL.")
     parser.add_argument("--issues", default="", help="Optional issues URL.")
+    parser.add_argument("--update-json-url", default="", help="Optional NeoForge update checker JSON URL.")
     parser.add_argument("--kotlin", dest="use_kotlin", action="store_true", help="Use Kotlin programming language.")
     parser.add_argument("--no-kotlin", dest="no_kotlin", action="store_true", help="Use Java programming language.")
     parser.add_argument("--kotlin-dsl", dest="use_kotlin_dsl", action="store_true", help="Use Kotlin DSL (.gradle.kts) build scripts.")
@@ -385,6 +386,7 @@ def _gather_config(
         homepage = args.homepage.strip() or inferred_urls[0]
         sources = args.sources.strip() or inferred_urls[1]
         issues = args.issues.strip() or inferred_urls[2]
+        update_json_url = args.update_json_url.strip()
         use_kotlin = bool(args.use_kotlin and not args.no_kotlin)
         use_kotlin_dsl = bool(args.use_kotlin_dsl and not args.no_kotlin_dsl)
     else:
@@ -505,6 +507,11 @@ def _gather_config(
             default=inferred_urls[2],
             validator=lambda v: core.validate_url(v, "Issues URL"),
         )
+        update_json_url = args.update_json_url.strip() or _prompt_text(
+            "Update JSON URL",
+            default="",
+            validator=lambda v: core.validate_url(v, "Update JSON URL"),
+        )
         if args.use_kotlin:
             use_kotlin = True
         elif args.no_kotlin:
@@ -537,6 +544,7 @@ def _gather_config(
         homepage=homepage,
         sources=sources,
         issues=issues,
+        update_json_url=update_json_url,
         use_kotlin=use_kotlin,
         use_kotlin_dsl=use_kotlin_dsl,
         exclude_generator_files=True,

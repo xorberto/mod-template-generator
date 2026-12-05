@@ -138,10 +138,18 @@
 
         <section class="form-section">
           <h2>Links</h2>
-          <div class="field">
-            <label for="homepage">Homepage URL</label>
-            <input type="url" id="homepage" placeholder="https://example.com" />
-            <small class="error-msg" id="homepageError"></small>
+          <div class="field-row">
+            <div class="field">
+              <label for="homepage">Homepage URL</label>
+              <input type="url" id="homepage" placeholder="https://example.com" />
+              <small class="error-msg" id="homepageError"></small>
+            </div>
+            <div class="field">
+              <label for="updateJsonUrl">Update JSON URL</label>
+              <input type="url" id="updateJsonUrl" placeholder="https://example.com/updates.json" />
+              <small class="hint">NeoForge update checker</small>
+              <small class="error-msg" id="updateJsonUrlError"></small>
+            </div>
           </div>
           <div class="field-row">
             <div class="field">

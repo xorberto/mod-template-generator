@@ -50,6 +50,7 @@
     customLicenseTextField: $("customLicenseTextField"),
     customLicenseText: $("customLicenseText"),
     homepage: $("homepage"),
+    updateJsonUrl: $("updateJsonUrl"),
     sources: $("sources"),
     issues: $("issues"),
     useKotlin: $("useKotlin"),
@@ -315,6 +316,7 @@
 
     for (const [el, errId] of [
       [els.homepage, "homepageError"],
+      [els.updateJsonUrl, "updateJsonUrlError"],
       [els.sources, "sourcesError"],
       [els.issues, "issuesError"],
     ]) {
@@ -681,6 +683,7 @@
         custom_license_spdx: els.customLicenseSpdx.value.trim(),
         custom_license_text: els.customLicenseText.value,
         homepage: els.homepage.value.trim(),
+        update_json_url: els.updateJsonUrl.value.trim(),
         sources: els.sources.value.trim(),
         issues: els.issues.value.trim(),
         use_kotlin: els.useKotlin.checked,
@@ -805,6 +808,7 @@ _zip_bytes, _summary = core.transform_and_zip(_files, _cfg, root_dir=_root_dir)
     els.customVersion,
     els.customLicenseSpdx,
     els.homepage,
+    els.updateJsonUrl,
     els.sources,
     els.issues,
     els.useKotlin,
